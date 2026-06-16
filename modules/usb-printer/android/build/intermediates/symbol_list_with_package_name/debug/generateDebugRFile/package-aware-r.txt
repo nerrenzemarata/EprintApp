@@ -1,0 +1,3 @@
+expo.modules.usbprinter
+string print_auto_click_description
+xml print_auto_click

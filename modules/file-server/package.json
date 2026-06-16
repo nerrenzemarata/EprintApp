@@ -1,0 +1,6 @@
+{
+  "name": "file-server",
+  "version": "1.0.0",
+  "description": "Local WiFi HTTP server for in-app file uploads with progress",
+  "main": "index.ts"
+}

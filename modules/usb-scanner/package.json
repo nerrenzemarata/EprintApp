@@ -1,0 +1,6 @@
+{
+  "name": "usb-scanner",
+  "version": "1.0.0",
+  "description": "USB OTG scanner module for Epson L6270 (ESCI protocol)",
+  "main": "index.ts"
+}

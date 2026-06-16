@@ -1,0 +1,47 @@
+-- Merging decision tree log ---
+manifest
+ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-printer\android\src\main\AndroidManifest.xml:2:1-22:12
+INJECTED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-printer\android\src\main\AndroidManifest.xml:2:1-22:12
+	package
+		ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-printer\android\src\main\AndroidManifest.xml:3:5-38
+		INJECTED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-printer\android\src\main\AndroidManifest.xml
+	xmlns:android
+		ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-printer\android\src\main\AndroidManifest.xml:2:11-69
+uses-feature#android.hardware.usb.host
+ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-printer\android\src\main\AndroidManifest.xml:5:3-85
+	android:required
+		ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-printer\android\src\main\AndroidManifest.xml:5:58-82
+	android:name
+		ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-printer\android\src\main\AndroidManifest.xml:5:17-57
+application
+ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-printer\android\src\main\AndroidManifest.xml:7:3-20:17
+service#expo.modules.usbprinter.PrintAutoClickService
+ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-printer\android\src\main\AndroidManifest.xml:8:5-19:15
+	android:label
+		ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-printer\android\src\main\AndroidManifest.xml:10:9-42
+	android:exported
+		ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-printer\android\src\main\AndroidManifest.xml:12:9-32
+	android:permission
+		ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-printer\android\src\main\AndroidManifest.xml:11:9-75
+	android:name
+		ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-printer\android\src\main\AndroidManifest.xml:9:9-46
+intent-filter#action:name:android.accessibilityservice.AccessibilityService
+ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-printer\android\src\main\AndroidManifest.xml:13:7-15:23
+action#android.accessibilityservice.AccessibilityService
+ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-printer\android\src\main\AndroidManifest.xml:14:9-84
+	android:name
+		ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-printer\android\src\main\AndroidManifest.xml:14:17-81
+meta-data#android.accessibilityservice
+ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-printer\android\src\main\AndroidManifest.xml:16:7-18:54
+	android:resource
+		ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-printer\android\src\main\AndroidManifest.xml:18:11-51
+	android:name
+		ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-printer\android\src\main\AndroidManifest.xml:17:11-54
+uses-sdk
+INJECTED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-printer\android\src\main\AndroidManifest.xml reason: use-sdk injection requested
+INJECTED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-printer\android\src\main\AndroidManifest.xml
+INJECTED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-printer\android\src\main\AndroidManifest.xml
+	android:targetSdkVersion
+		INJECTED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-printer\android\src\main\AndroidManifest.xml
+	android:minSdkVersion
+		INJECTED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-printer\android\src\main\AndroidManifest.xml

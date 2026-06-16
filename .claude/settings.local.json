@@ -1,0 +1,32 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(npm install:*)",
+      "WebFetch(domain:expo.dev)",
+      "Bash(npx tsc:*)",
+      "Bash(npm remove:*)",
+      "Bash(npx expo:*)",
+      "Bash(eas build:*)",
+      "Bash(echo \"EAS build started in background, PID: $!\")",
+      "Bash(jobs -l)",
+      "Read(//tmp/**)",
+      "Bash(echo \"EXIT: $?\")",
+      "Bash(eas build:list --platform android --limit 3 --json)",
+      "Bash(grep \"\\\\.py$\")",
+      "Bash(grep -v \"\\\\.py$\")",
+      "WebSearch",
+      "WebFetch(domain:ftp.pwg.org)",
+      "WebFetch(domain:www.cups.org)",
+      "WebFetch(domain:download.ebz.epson.net)",
+      "WebFetch(domain:github.com)",
+      "WebFetch(domain:download-center.epson.com)",
+      "WebFetch(domain:epson.com)",
+      "WebFetch(domain:mopria.org)",
+      "WebFetch(domain:blog.mopria.org)",
+      "Bash(node -e ':*)",
+      "Bash(node -e \"const fs = require\\('expo-file-system'\\); console.log\\(Object.keys\\(fs\\)\\);\")",
+      "Bash(printf:*)",
+      "Bash(npm list:*)"
+    ]
+  }
+}

@@ -1,0 +1,2 @@
+int string print_auto_click_description 0x0
+int xml print_auto_click 0x0

@@ -1,0 +1,6 @@
+{
+  "name": "bluetooth-receiver",
+  "version": "1.0.0",
+  "description": "Bluetooth OBEX OPP receiver — accept file transfers from any Android phone",
+  "main": "index.ts"
+}

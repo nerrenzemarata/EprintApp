@@ -1,0 +1,14 @@
+1<?xml version="1.0" encoding="utf-8"?>
+2<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+3    package="expo.modules.usbscanner" >
+4
+5    <uses-sdk android:minSdkVersion="21" />
+6
+7    <uses-feature
+7-->C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-scanner\android\src\main\AndroidManifest.xml:5:3-85
+8        android:name="android.hardware.usb.host"
+8-->C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-scanner\android\src\main\AndroidManifest.xml:5:17-57
+9        android:required="false" />
+9-->C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-scanner\android\src\main\AndroidManifest.xml:5:58-82
+10
+11</manifest>

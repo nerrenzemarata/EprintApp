@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="print_auto_click_description">EPrint kiosk service: auto-confirms the print dialog and auto-accepts incoming Bluetooth file transfers.</string>
+</resources>

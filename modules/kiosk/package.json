@@ -1,0 +1,6 @@
+{
+  "name": "kiosk",
+  "version": "1.0.0",
+  "description": "Android Device Owner kiosk lock/unlock module",
+  "main": "index.ts"
+}

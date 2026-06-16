@@ -1,0 +1,6 @@
+{
+  "name": "usb-storage",
+  "version": "1.0.0",
+  "description": "USB OTG flash drive file detection for EPrint kiosk",
+  "main": "index.ts"
+}

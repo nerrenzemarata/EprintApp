@@ -1,0 +1,48 @@
+-- Merging decision tree log ---
+manifest
+ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\file-server\android\src\main\AndroidManifest.xml:2:1-13:12
+INJECTED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\file-server\android\src\main\AndroidManifest.xml:2:1-13:12
+	package
+		INJECTED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\file-server\android\src\main\AndroidManifest.xml
+	xmlns:android
+		ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\file-server\android\src\main\AndroidManifest.xml:2:11-69
+uses-permission#android.permission.INTERNET
+ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\file-server\android\src\main\AndroidManifest.xml:4:3-65
+	android:name
+		ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\file-server\android\src\main\AndroidManifest.xml:4:20-62
+uses-permission#android.permission.RECORD_AUDIO
+ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\file-server\android\src\main\AndroidManifest.xml:5:3-69
+	android:name
+		ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\file-server\android\src\main\AndroidManifest.xml:5:20-66
+uses-permission#android.permission.CAMERA
+ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\file-server\android\src\main\AndroidManifest.xml:6:3-63
+	android:name
+		ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\file-server\android\src\main\AndroidManifest.xml:6:20-60
+uses-permission#android.permission.ACCESS_WIFI_STATE
+ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\file-server\android\src\main\AndroidManifest.xml:7:3-74
+	android:name
+		ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\file-server\android\src\main\AndroidManifest.xml:7:20-71
+uses-permission#android.permission.CHANGE_WIFI_STATE
+ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\file-server\android\src\main\AndroidManifest.xml:8:3-74
+	android:name
+		ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\file-server\android\src\main\AndroidManifest.xml:8:20-71
+uses-permission#android.permission.ACCESS_NETWORK_STATE
+ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\file-server\android\src\main\AndroidManifest.xml:9:3-77
+	android:name
+		ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\file-server\android\src\main\AndroidManifest.xml:9:20-74
+uses-permission#android.permission.ACCESS_FINE_LOCATION
+ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\file-server\android\src\main\AndroidManifest.xml:10:3-77
+	android:name
+		ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\file-server\android\src\main\AndroidManifest.xml:10:20-74
+uses-permission#android.permission.NEARBY_WIFI_DEVICES
+ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\file-server\android\src\main\AndroidManifest.xml:11:3-76
+	android:name
+		ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\file-server\android\src\main\AndroidManifest.xml:11:20-73
+uses-sdk
+INJECTED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\file-server\android\src\main\AndroidManifest.xml reason: use-sdk injection requested
+INJECTED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\file-server\android\src\main\AndroidManifest.xml
+INJECTED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\file-server\android\src\main\AndroidManifest.xml
+	android:targetSdkVersion
+		INJECTED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\file-server\android\src\main\AndroidManifest.xml
+	android:minSdkVersion
+		INJECTED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\file-server\android\src\main\AndroidManifest.xml

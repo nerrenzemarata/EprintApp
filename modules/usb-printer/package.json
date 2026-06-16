@@ -1,0 +1,9 @@
+{
+  "name": "usb-printer",
+  "version": "1.0.0",
+  "description": "USB OTG printing module for Epson L6270",
+  "main": "index.ts",
+  "android": {
+    "gradleAar": false
+  }
+}
