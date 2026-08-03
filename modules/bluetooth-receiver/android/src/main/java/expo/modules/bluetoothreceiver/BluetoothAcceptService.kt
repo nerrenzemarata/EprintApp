@@ -4,6 +4,9 @@ import android.app.Notification
 import android.app.PendingIntent
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import android.util.Log
+
+private const val TAG = "EPrintBtAccept"
 
 /**
  * Intercepts Bluetooth OPP notifications from any package whose name contains "bluetooth".
@@ -36,6 +39,16 @@ class BluetoothAcceptService : NotificationListenerService() {
         }
     }
 
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        Log.d(TAG, "onListenerConnected — notification access is active")
+    }
+
+    override fun onListenerDisconnected() {
+        super.onListenerDisconnected()
+        Log.w(TAG, "onListenerDisconnected — notification access was revoked or service was killed")
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         val pkg = sbn.packageName ?: return
         if (!pkg.contains("bluetooth", ignoreCase = true)) return
@@ -44,6 +57,9 @@ class BluetoothAcceptService : NotificationListenerService() {
         val extras  = sbn.notification?.extras
         val title   = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: ""
         val body    = extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()  ?: ""
+        val actionLabels = actions.map { it.title?.toString() ?: "?" }
+
+        Log.d(TAG, "notification from pkg=$pkg title=\"$title\" body=\"$body\" actions=$actionLabels")
 
         var acceptAction:  Notification.Action? = null
         var declineAction: Notification.Action? = null
@@ -65,8 +81,9 @@ class BluetoothAcceptService : NotificationListenerService() {
 
             val fileName   = extractFileName(title, body)
             val totalBytes = extractFileSize("$title $body")
+            Log.d(TAG, "=> treated as INCOMING (accept action found): fileName=$fileName totalBytes=$totalBytes")
 
-            try { cancelNotification(sbn.key) } catch (_: Exception) {}
+            try { cancelNotification(sbn.key) } catch (e: Exception) { Log.w(TAG, "cancelNotification failed", e) }
             onIncoming?.invoke(fileName, totalBytes)
             return
         }
@@ -74,15 +91,24 @@ class BluetoothAcceptService : NotificationListenerService() {
         // ── 2. File received — only if we already accepted a transfer ─────────
         // Guard: if transferAccepted is false, this notification appeared before the
         // user tapped Accept (or it's some unrelated BT notification).
-        if (!transferAccepted) return
+        if (!transferAccepted) {
+            Log.d(TAG, "=> no accept action, and transferAccepted=false — ignoring")
+            return
+        }
 
         val lc = "$title $body".lowercase()
-        if (lc.contains("sending") && !lc.contains("receiv")) return   // outgoing only
+        if (lc.contains("sending") && !lc.contains("receiv")) {
+            Log.d(TAG, "=> looks like an OUTGOING share notification — ignoring")
+            return
+        }
 
         val fileName = extractFileName(title, body)
         if (fileName.isNotEmpty() && fileName != "file" && fileName.contains(".")) {
-            try { cancelNotification(sbn.key) } catch (_: Exception) {}
+            Log.d(TAG, "=> treated as FILE COMPLETE: fileName=$fileName")
+            try { cancelNotification(sbn.key) } catch (e: Exception) { Log.w(TAG, "cancelNotification failed", e) }
             onFileComplete?.invoke(fileName)
+        } else {
+            Log.d(TAG, "=> transferAccepted=true but no parseable filename found in this notification — ignoring")
         }
     }
 

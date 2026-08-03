@@ -16,7 +16,10 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 
-private val PRINTABLE_EXT = setOf("pdf", "jpg", "jpeg", "png", "doc", "docx")
+// PDF only from USB drives, by design — untrusted removable media is the
+// highest-risk file source this kiosk accepts, and DOC/DOCX/image handling
+// pulls in more parsing surface than a straight PDF render does.
+private val PRINTABLE_EXT = setOf("pdf")
 
 class UsbStorageModule : Module() {
     private var receiver: BroadcastReceiver? = null

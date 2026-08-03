@@ -1,23 +1,23 @@
 -- Merging decision tree log ---
 manifest
-ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-scanner\android\src\main\AndroidManifest.xml:2:1-8:12
-INJECTED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-scanner\android\src\main\AndroidManifest.xml:2:1-8:12
+ADDED from C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\usb-scanner\android\src\main\AndroidManifest.xml:2:1-8:12
+INJECTED from C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\usb-scanner\android\src\main\AndroidManifest.xml:2:1-8:12
 	package
-		ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-scanner\android\src\main\AndroidManifest.xml:3:5-38
-		INJECTED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-scanner\android\src\main\AndroidManifest.xml
+		ADDED from C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\usb-scanner\android\src\main\AndroidManifest.xml:3:5-38
+		INJECTED from C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\usb-scanner\android\src\main\AndroidManifest.xml
 	xmlns:android
-		ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-scanner\android\src\main\AndroidManifest.xml:2:11-69
+		ADDED from C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\usb-scanner\android\src\main\AndroidManifest.xml:2:11-69
 uses-feature#android.hardware.usb.host
-ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-scanner\android\src\main\AndroidManifest.xml:5:3-85
+ADDED from C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\usb-scanner\android\src\main\AndroidManifest.xml:5:3-85
 	android:required
-		ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-scanner\android\src\main\AndroidManifest.xml:5:58-82
+		ADDED from C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\usb-scanner\android\src\main\AndroidManifest.xml:5:58-82
 	android:name
-		ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-scanner\android\src\main\AndroidManifest.xml:5:17-57
+		ADDED from C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\usb-scanner\android\src\main\AndroidManifest.xml:5:17-57
 uses-sdk
-INJECTED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-scanner\android\src\main\AndroidManifest.xml reason: use-sdk injection requested
-INJECTED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-scanner\android\src\main\AndroidManifest.xml
-INJECTED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-scanner\android\src\main\AndroidManifest.xml
+INJECTED from C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\usb-scanner\android\src\main\AndroidManifest.xml reason: use-sdk injection requested
+INJECTED from C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\usb-scanner\android\src\main\AndroidManifest.xml
+INJECTED from C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\usb-scanner\android\src\main\AndroidManifest.xml
 	android:targetSdkVersion
-		INJECTED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-scanner\android\src\main\AndroidManifest.xml
+		INJECTED from C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\usb-scanner\android\src\main\AndroidManifest.xml
 	android:minSdkVersion
-		INJECTED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-scanner\android\src\main\AndroidManifest.xml
+		INJECTED from C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\usb-scanner\android\src\main\AndroidManifest.xml

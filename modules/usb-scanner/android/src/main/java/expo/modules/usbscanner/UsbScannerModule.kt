@@ -203,7 +203,17 @@ class UsbScannerModule : Module() {
                         .build()
 
                     val colorModeXml = if (colorMode == "color") "RGB24" else "Grayscale8"
+                    // eSCL ScanRegion units are fixed at 1/300 inch regardless of the
+                    // requested scan resolution (a common source of bugs — do not use
+                    // XResolution/YResolution here).
+                    fun mmToEsclUnits(mm: Int): Int = (mm * 300.0 / 25.4).roundToInt()
+                    val regionWidth  = mmToEsclUnits(210) // A4
+                    val regionHeight = mmToEsclUnits(297)
+
                     // NOTE: Epson L6270 supports only 100/200/300/600/1200 DPI — 150 causes HTTP 409
+                    // NOTE: without an explicit ScanRegions block, this Epson's eSCL
+                    // implementation was returning a blank/white page instead of
+                    // erroring — it needs to be told exactly what area to capture.
                     val scanXml = """<?xml version="1.0" encoding="UTF-8"?>
 <scan:ScanSettings xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03" xmlns:pwg="http://www.pwg.org/schemas/2010/12/sm">
   <pwg:Version>2.9</pwg:Version>
@@ -212,6 +222,15 @@ class UsbScannerModule : Module() {
   <scan:XResolution>200</scan:XResolution>
   <scan:YResolution>200</scan:YResolution>
   <pwg:DocumentFormat>image/jpeg</pwg:DocumentFormat>
+  <scan:ScanRegions>
+    <scan:ScanRegion>
+      <pwg:ContentRegionUnits>escl:ThreeHundredthsOfInches</pwg:ContentRegionUnits>
+      <pwg:Height>$regionHeight</pwg:Height>
+      <pwg:Width>$regionWidth</pwg:Width>
+      <pwg:XOffset>0</pwg:XOffset>
+      <pwg:YOffset>0</pwg:YOffset>
+    </scan:ScanRegion>
+  </scan:ScanRegions>
 </scan:ScanSettings>"""
 
                     // ── 1. Clear any stuck jobs ───────────────────────────

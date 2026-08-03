@@ -9,10 +9,16 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Paint
 import android.graphics.pdf.PdfDocument
 import android.graphics.pdf.PdfRenderer
 import android.hardware.usb.*
 import android.net.Uri
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
@@ -141,6 +147,74 @@ class UsbPrinterModule : Module() {
             } catch (e: Exception) {
                 promise.reject("USB_LIST_ERROR", e.message ?: "Unknown error", e)
             }
+        }
+
+        // ── discoverNetworkPrinters ─────────────────────────────────────────
+        // Browses the local network via mDNS/Bonjour (_ipp._tcp) for IPP-capable
+        // printers — the same discovery mechanism AirPrint/Mopria use. No
+        // hardcoded IP needed; returns whatever printers announce themselves.
+        AsyncFunction("discoverNetworkPrinters") { timeoutMs: Int, promise: Promise ->
+            val ctx = appContext.reactContext
+                ?: return@AsyncFunction promise.resolve(emptyList<Map<String, Any>>())
+
+            val nsdManager = ctx.getSystemService(Context.NSD_SERVICE) as? NsdManager
+                ?: return@AsyncFunction promise.resolve(emptyList<Map<String, Any>>())
+            val wifiManager = ctx.applicationContext
+                .getSystemService(Context.WIFI_SERVICE) as? WifiManager
+
+            // mDNS relies on multicast packets, which some devices drop unless
+            // a multicast lock is held.
+            val multicastLock = wifiManager?.createMulticastLock("eprint-mdns")
+            multicastLock?.setReferenceCounted(true)
+            try { multicastLock?.acquire() } catch (_: Exception) {}
+
+            val found = java.util.Collections.synchronizedList(mutableListOf<Map<String, Any>>())
+            val seen  = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+            var finished = false
+
+            val resolveListener = object : NsdManager.ResolveListener {
+                override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) { /* skip */ }
+                override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
+                    val host = serviceInfo.host?.hostAddress ?: return
+                    val key = "$host:${serviceInfo.port}"
+                    if (seen.add(key)) {
+                        found.add(mapOf(
+                            "name" to serviceInfo.serviceName,
+                            "host" to host,
+                            "port" to serviceInfo.port
+                        ))
+                    }
+                }
+            }
+
+            val discoveryListener = object : NsdManager.DiscoveryListener {
+                override fun onDiscoveryStarted(regType: String) {}
+                override fun onServiceFound(service: NsdServiceInfo) {
+                    try { nsdManager.resolveService(service, resolveListener) } catch (_: Exception) {}
+                }
+                override fun onServiceLost(service: NsdServiceInfo) {}
+                override fun onDiscoveryStopped(serviceType: String) {}
+                override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {}
+                override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
+            }
+
+            fun finish() {
+                if (finished) return
+                finished = true
+                try { nsdManager.stopServiceDiscovery(discoveryListener) } catch (_: Exception) {}
+                try { multicastLock?.release() } catch (_: Exception) {}
+                promise.resolve(found.toList())
+            }
+
+            try {
+                nsdManager.discoverServices("_ipp._tcp.", NsdManager.PROTOCOL_DNS_SD, discoveryListener)
+            } catch (e: Exception) {
+                try { multicastLock?.release() } catch (_: Exception) {}
+                promise.resolve(emptyList<Map<String, Any>>())
+                return@AsyncFunction
+            }
+
+            Handler(Looper.getMainLooper()).postDelayed({ finish() }, timeoutMs.toLong())
         }
 
         // ── requestPermission ────────────────────────────────────────────
@@ -462,8 +536,16 @@ class UsbPrinterModule : Module() {
         }
 
         // ── printDirect ──────────────────────────────────────────────────
-        // Renders PDF pages to bitmaps, encodes as PWG Raster (sRGB_8),
-        // and sends via IPP over HTTPS — NO dialog.
+        // Talks IPP directly to the printer over HTTPS — NO PrintManager,
+        // NO system dialog, NO Print Spooler involved.
+        //
+        // First asks the printer (Get-Printer-Attributes) what document
+        // formats it actually accepts. Most IPP/AirPrint printers accept
+        // "application/pdf" directly — that path is used when available
+        // since it skips our own raster conversion entirely (fewer ways to
+        // get the bytes wrong). Falls back to hand-built PWG Raster only if
+        // the printer doesn't advertise PDF support.
+        //
         // pageIndices: 0-based page indices. Empty = all pages.
         AsyncFunction("printDirect") {
             host: String,
@@ -471,60 +553,217 @@ class UsbPrinterModule : Module() {
             mimeType: String,
             pageIndices: List<Int>,
             copies: Int,
+            port: Int,
+            color: Boolean,
             promise: Promise ->
+
+            var supportedFormats = emptySet<String>()
+            var attrQueryError: String? = null
+            var chosenFormat = "unknown"
 
             Thread {
                 try {
                     val ctx = appContext.reactContext ?: throw Exception("No context")
-                    val dpi   = 300
-                    val pageW = mmToPx(210, dpi)
-                    val pageH = mmToPx(297, dpi)
+                    val httpUrl    = "https://$host:$port/ipp/print"
+                    val printerUri = "ipp://$host:$port/ipp/print"
 
-                    val bitmaps = mutableListOf<Bitmap>()
-
-                    if (mimeType == "application/pdf") {
-                        val pfd = if (uri.startsWith("file://"))
-                            ParcelFileDescriptor.open(
-                                java.io.File(uri.removePrefix("file://")),
-                                ParcelFileDescriptor.MODE_READ_ONLY)
-                        else
-                            ctx.contentResolver.openFileDescriptor(Uri.parse(uri), "r")
-                                ?: throw Exception("Cannot open PDF: $uri")
-
-                        val renderer = PdfRenderer(pfd)
-                        val indices = if (pageIndices.isEmpty())
-                            (0 until renderer.pageCount).toList()
-                        else
-                            pageIndices.filter { it < renderer.pageCount }
-
-                        for (idx in indices) {
-                            val page = renderer.openPage(idx)
-                            val bmp  = Bitmap.createBitmap(pageW, pageH, Bitmap.Config.ARGB_8888)
-                            Canvas(bmp).drawColor(Color.WHITE)
-                            page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
-                            page.close()
-                            bitmaps.add(bmp)
-                        }
-                        renderer.close(); pfd.close()
-                    } else {
-                        bitmaps.add(loadImageBitmap(ctx, uri, pageW, pageH))
+                    supportedFormats = try {
+                        getSupportedDocumentFormats(httpUrl, printerUri)
+                    } catch (e: Exception) {
+                        attrQueryError = e.message
+                        emptySet()
+                    }
+                    chosenFormat = when {
+                        supportedFormats.contains("application/pdf") -> "application/pdf"
+                        supportedFormats.contains("image/jpeg")      -> "image/jpeg"
+                        else                                         -> "image/pwg-raster"
                     }
 
-                    val pwgData = buildPwgRasterDocument(bitmaps, dpi, 210, 297)
-                    bitmaps.forEach { it.recycle() }
+                    when (chosenFormat) {
+                        "application/pdf" -> {
+                            val pdfBytes: ByteArray = when {
+                                mimeType == "application/pdf" && pageIndices.isNotEmpty() ->
+                                    readAllBytes(ctx, extractPagesToPdf(ctx, uri, pageIndices))
+                                mimeType == "application/pdf" ->
+                                    readAllBytes(ctx, uri)
+                                mimeType.startsWith("image/") ->
+                                    imageToPdfBytes(ctx, uri)
+                                else ->
+                                    throw Exception("Unsupported mime type: $mimeType")
+                            }
 
-                    sendIppPrintJob(
-                        httpUrl        = "https://$host:631/ipp/print",
-                        printerUri     = "ipp://$host:631/ipp/print",
-                        documentBytes  = pwgData,
-                        documentFormat = "image/pwg-raster",
-                        copies         = copies,
-                        pageIndices    = emptyList() // pages already selected during render
-                    )
+                            sendIppPrintJob(
+                                httpUrl        = httpUrl,
+                                printerUri     = printerUri,
+                                documentBytes  = pdfBytes,
+                                documentFormat = "application/pdf",
+                                copies         = copies,
+                                color          = color
+                            )
+                        }
+                        else -> {
+                            // JPEG/PWG raster: one page rendered, encoded, sent and freed
+                            // at a time — each page becomes its own IPP job — so memory
+                            // use stays bounded regardless of document length (a
+                            // whole-document buffer here is what caused the OOM crash).
+                            val dpi   = 300
+                            val pageW = mmToPx(210, dpi)
+                            val pageH = mmToPx(297, dpi)
+                            val effectiveCopies = if (copies < 1) 1 else copies
+
+                            if (mimeType == "application/pdf") {
+                                val pfd = if (uri.startsWith("file://"))
+                                    ParcelFileDescriptor.open(
+                                        java.io.File(uri.removePrefix("file://")),
+                                        ParcelFileDescriptor.MODE_READ_ONLY)
+                                else
+                                    ctx.contentResolver.openFileDescriptor(Uri.parse(uri), "r")
+                                        ?: throw Exception("Cannot open PDF: $uri")
+
+                                val renderer = PdfRenderer(pfd)
+                                val indices = if (pageIndices.isEmpty())
+                                    (0 until renderer.pageCount).toList()
+                                else
+                                    pageIndices.filter { it < renderer.pageCount }
+
+                                repeat(effectiveCopies) {
+                                    for (idx in indices) {
+                                        val page = renderer.openPage(idx)
+                                        val bmp  = Bitmap.createBitmap(pageW, pageH, Bitmap.Config.ARGB_8888)
+                                        Canvas(bmp).drawColor(Color.WHITE)
+                                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+                                        page.close()
+
+                                        sendSinglePageJob(httpUrl, printerUri, bmp, dpi, chosenFormat, color)
+                                        bmp.recycle()
+                                    }
+                                }
+                                renderer.close(); pfd.close()
+                            } else {
+                                repeat(effectiveCopies) {
+                                    val bmp = loadImageBitmap(ctx, uri, pageW, pageH)
+                                    sendSinglePageJob(httpUrl, printerUri, bmp, dpi, chosenFormat, color)
+                                    bmp.recycle()
+                                }
+                            }
+                        }
+                    }
 
                     promise.resolve(null)
                 } catch (e: Exception) {
-                    promise.reject("PRINT_DIRECT_ERROR", e.message ?: "Print failed", e)
+                    val diag = "[chosen=$chosenFormat, printer-supports=$supportedFormats" +
+                        (attrQueryError?.let { ", attribute-query-failed=$it" } ?: "") + "] "
+                    promise.reject("PRINT_DIRECT_ERROR", diag + (e.message ?: "Print failed"), e)
+                }
+            }.start()
+        }
+
+        // ── testPrint ────────────────────────────────────────────────────
+        // Sends a one-page test document to confirm the saved printer is
+        // actually reachable and prints — same negotiated-format path as
+        // printDirect, no file input needed.
+        AsyncFunction("testPrint") { host: String, port: Int, promise: Promise ->
+            var supportedFormats = emptySet<String>()
+            var attrQueryError: String? = null
+            var chosenFormat = "unknown"
+
+            Thread {
+                try {
+                    val httpUrl    = "https://$host:$port/ipp/print"
+                    val printerUri = "ipp://$host:$port/ipp/print"
+
+                    supportedFormats = try {
+                        getSupportedDocumentFormats(httpUrl, printerUri)
+                    } catch (e: Exception) {
+                        attrQueryError = e.message
+                        emptySet()
+                    }
+                    chosenFormat = when {
+                        supportedFormats.contains("application/pdf") -> "application/pdf"
+                        supportedFormats.contains("image/jpeg")      -> "image/jpeg"
+                        else                                         -> "image/pwg-raster"
+                    }
+
+                    when (chosenFormat) {
+                        "application/pdf" -> sendIppPrintJob(
+                            httpUrl        = httpUrl,
+                            printerUri     = printerUri,
+                            documentBytes  = buildTestPagePdf(),
+                            documentFormat = "application/pdf",
+                            copies         = 1
+                        )
+                        "image/jpeg" -> {
+                            val bmp = buildTestPageBitmap(300)
+                            val jpegBytes = bitmapToJpegBytes(bmp)
+                            bmp.recycle()
+                            sendIppPrintJob(
+                                httpUrl        = httpUrl,
+                                printerUri     = printerUri,
+                                documentBytes  = jpegBytes,
+                                documentFormat = "image/jpeg",
+                                copies         = 1
+                            )
+                        }
+                        else -> {
+                            val dpi = 300
+                            val bmp = buildTestPageBitmap(dpi)
+                            val pwgData = buildPwgRasterDocument(listOf(bmp), dpi, 210, 297)
+                            bmp.recycle()
+                            sendIppPrintJob(
+                                httpUrl        = httpUrl,
+                                printerUri     = printerUri,
+                                documentBytes  = pwgData,
+                                documentFormat = "image/pwg-raster",
+                                copies         = 1
+                            )
+                        }
+                    }
+
+                    promise.resolve(null)
+                } catch (e: Exception) {
+                    val diag = "[chosen=$chosenFormat, printer-supports=$supportedFormats" +
+                        (attrQueryError?.let { ", attribute-query-failed=$it" } ?: "") + "] "
+                    promise.reject("TEST_PRINT_ERROR", diag + (e.message ?: "Test print failed"), e)
+                }
+            }.start()
+        }
+
+        // Lightweight readiness check — a single Get-Printer-Attributes round trip,
+        // no page is ever printed. Used by the admin "auto-detect" toggle so it can
+        // be run repeatedly without wasting paper/ink.
+        AsyncFunction("checkPrinterStatus") { host: String, port: Int, promise: Promise ->
+            Thread {
+                try {
+                    val httpUrl    = "https://$host:$port/ipp/print"
+                    val printerUri = "ipp://$host:$port/ipp/print"
+                    val request = buildIppGetPrinterStateRequest(printerUri)
+                    val response = postIpp(httpUrl, request)
+                    val status = parseIppStatus(response)
+                    if (status >= 0x0400) {
+                        promise.resolve(mapOf(
+                            "reachable" to true, "ready" to false,
+                            "reasons" to emptyList<String>(),
+                            "message" to ippErrorMessage(response, status),
+                        ))
+                        return@Thread
+                    }
+                    val reasons = parseIppAttributeValues(response, "printer-state-reasons")
+                        .filter { it != "none" }
+                    val hasBlockingReason = reasons.any {
+                        it.contains("error", ignoreCase = true) || it.contains("offline", ignoreCase = true)
+                    }
+                    promise.resolve(mapOf(
+                        "reachable" to true,
+                        "ready" to !hasBlockingReason,
+                        "reasons" to reasons,
+                        "message" to if (hasBlockingReason) "Printer reports: ${reasons.joinToString(", ")}" else "Printer is ready",
+                    ))
+                } catch (e: Exception) {
+                    promise.resolve(mapOf(
+                        "reachable" to false, "ready" to false,
+                        "reasons" to emptyList<String>(),
+                        "message" to (e.message ?: "Printer not reachable"),
+                    ))
                 }
             }.start()
         }
@@ -582,17 +821,9 @@ class UsbPrinterModule : Module() {
         }
     }
 
-    // ── Direct IPP helper ────────────────────────────────────────────────
+    // ── Direct IPP helpers ───────────────────────────────────────────────
 
-    private fun sendIppPrintJob(
-        httpUrl: String,
-        printerUri: String,
-        documentBytes: ByteArray,
-        documentFormat: String = "application/pdf",
-        copies: Int = 1,
-        pageIndices: List<Int> = emptyList()
-    ) {
-        val ippRequest = buildIppPrintJobRequest(printerUri, documentFormat, copies, documentBytes, pageIndices)
+    private fun postIpp(httpUrl: String, requestBytes: ByteArray): ByteArray {
         val conn = java.net.URL(httpUrl).openConnection() as HttpsURLConnection
 
         // Trust the printer's self-signed certificate
@@ -609,11 +840,11 @@ class UsbPrinterModule : Module() {
         conn.requestMethod = "POST"
         conn.doOutput     = true
         conn.setRequestProperty("Content-Type",   "application/ipp")
-        conn.setRequestProperty("Content-Length", ippRequest.size.toString())
+        conn.setRequestProperty("Content-Length", requestBytes.size.toString())
         conn.connectTimeout = 10_000
         conn.readTimeout    = 120_000
 
-        conn.outputStream.use { it.write(ippRequest) }
+        conn.outputStream.use { it.write(requestBytes) }
         val code = conn.responseCode
         val body = try { conn.inputStream.use { it.readBytes() } } catch (_: Exception) {
             try { conn.errorStream?.use { it.readBytes() } } catch (_: Exception) { null }
@@ -621,8 +852,235 @@ class UsbPrinterModule : Module() {
         }
         conn.disconnect()
 
-        if (code != 200) throw Exception("IPP error $code from printer — ${body.toString(Charsets.UTF_8).take(200)}")
-        checkIppResponse(body)
+        if (code != 200) throw Exception("IPP HTTP error $code from printer — ${body.toString(Charsets.UTF_8).take(200)}")
+        return body
+    }
+
+    // Statuses that mean "printer is still busy with the previous job, try again shortly" —
+    // expected when firing several per-page jobs back-to-back at a slow inkjet.
+    private val TRANSIENT_IPP_STATUSES = setOf(0x0502, 0x0505, 0x0507)
+
+    private fun sendIppPrintJob(
+        httpUrl: String,
+        printerUri: String,
+        documentBytes: ByteArray,
+        documentFormat: String = "application/pdf",
+        copies: Int = 1,
+        color: Boolean = true,
+        pageIndices: List<Int> = emptyList()
+    ) {
+        val ippRequest = buildIppPrintJobRequest(printerUri, documentFormat, copies, documentBytes, pageIndices, color)
+
+        // A physical inkjet can take well over the old ~9s total retry budget to
+        // finish one page before it'll accept the next per-page job — 15 attempts
+        // at a fixed 4s gap gives ~56s of headroom before we actually give up.
+        val maxAttempts = 15
+        for (attempt in 1..maxAttempts) {
+            val body = postIpp(httpUrl, ippRequest)
+            val status = parseIppStatus(body)
+            if (status < 0x0400) return
+            if (status !in TRANSIENT_IPP_STATUSES || attempt == maxAttempts) {
+                throw Exception(ippErrorMessage(body, status))
+            }
+            Thread.sleep(4000L)
+        }
+    }
+
+    /** Converts a bitmap to grayscale for black & white print jobs. */
+    private fun toGrayscale(bitmap: Bitmap): Bitmap {
+        val gray = Bitmap.createBitmap(bitmap.width, bitmap.height, Bitmap.Config.ARGB_8888)
+        val paint = Paint().apply {
+            colorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(0f) })
+        }
+        Canvas(gray).drawBitmap(bitmap, 0f, 0f, paint)
+        return gray
+    }
+
+    /** Encodes one already-rendered page as JPEG or single-page PWG raster and sends it as its own IPP job. */
+    private fun sendSinglePageJob(httpUrl: String, printerUri: String, sourceBmp: Bitmap, dpi: Int, format: String, color: Boolean) {
+        val bmp = if (color) sourceBmp else toGrayscale(sourceBmp)
+        try {
+            if (format == "image/jpeg") {
+                sendIppPrintJob(httpUrl, printerUri, bitmapToJpegBytes(bmp), "image/jpeg", 1, color)
+            } else {
+                sendIppPrintJob(httpUrl, printerUri, buildPwgRasterDocument(listOf(bmp), dpi, 210, 297), "image/pwg-raster", 1, color)
+            }
+        } finally {
+            if (!color) bmp.recycle()
+        }
+    }
+
+    /** Asks the printer (Get-Printer-Attributes) which document formats it accepts. */
+    private fun getSupportedDocumentFormats(httpUrl: String, printerUri: String): Set<String> {
+        val request = buildIppGetPrinterAttributesRequest(printerUri)
+        val body = postIpp(httpUrl, request)
+        return parseSupportedDocumentFormats(body)
+    }
+
+    private fun buildIppGetPrinterAttributesRequest(printerUri: String): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write(0x01); out.write(0x01)          // version 1.1
+        out.write(0x00); out.write(0x0B)          // operation: Get-Printer-Attributes
+        out.write(0x00); out.write(0x00); out.write(0x00); out.write(0x01) // request-id: 1
+
+        out.write(0x01) // operation-attributes-tag
+        ippAttrStr(out, 0x47, "attributes-charset",          "utf-8")
+        ippAttrStr(out, 0x48, "attributes-natural-language", "en")
+        ippAttrStr(out, 0x45, "printer-uri",                 printerUri)
+        ippAttrStr(out, 0x44, "requested-attributes",        "document-format-supported")
+
+        out.write(0x03) // end-of-attributes-tag
+        return out.toByteArray()
+    }
+
+    private fun buildIppGetPrinterStateRequest(printerUri: String): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write(0x01); out.write(0x01)          // version 1.1
+        out.write(0x00); out.write(0x0B)          // operation: Get-Printer-Attributes
+        out.write(0x00); out.write(0x00); out.write(0x00); out.write(0x01) // request-id: 1
+
+        out.write(0x01) // operation-attributes-tag
+        ippAttrStr(out, 0x47, "attributes-charset",          "utf-8")
+        ippAttrStr(out, 0x48, "attributes-natural-language", "en")
+        ippAttrStr(out, 0x45, "printer-uri",                 printerUri)
+        ippAttrStr(out, 0x44, "requested-attributes",        "printer-state-reasons")
+
+        out.write(0x03) // end-of-attributes-tag
+        return out.toByteArray()
+    }
+
+    /** Generic IPP response walker — pulls out every value for a given attribute name. */
+    private fun parseIppAttributeValues(response: ByteArray, attrName: String): List<String> {
+        val values = mutableListOf<String>()
+        if (response.size < 8) return values
+        var pos = 8
+        var lastAttrName = ""
+        while (pos < response.size) {
+            val tag = response[pos].toInt() and 0xFF
+            pos += 1
+            if (tag == 0x03) break        // end-of-attributes-tag
+            if (tag < 0x10) continue      // group delimiter (operation/job/printer/unsupported-attributes-tag)
+
+            if (pos + 2 > response.size) break
+            val nameLen = ((response[pos].toInt() and 0xFF) shl 8) or (response[pos + 1].toInt() and 0xFF)
+            pos += 2
+            val name = if (nameLen > 0) {
+                val n = String(response, pos, nameLen, Charsets.UTF_8)
+                pos += nameLen
+                lastAttrName = n
+                n
+            } else lastAttrName
+
+            if (pos + 2 > response.size) break
+            val valueLen = ((response[pos].toInt() and 0xFF) shl 8) or (response[pos + 1].toInt() and 0xFF)
+            pos += 2
+            if (pos + valueLen > response.size) break
+            val value = String(response, pos, valueLen, Charsets.UTF_8)
+            pos += valueLen
+
+            if (name == attrName) values.add(value)
+        }
+        return values
+    }
+
+    private fun parseSupportedDocumentFormats(response: ByteArray): Set<String> =
+        parseIppAttributeValues(response, "document-format-supported").toSet()
+
+    private fun readAllBytes(ctx: Context, uri: String): ByteArray {
+        val stream = if (uri.startsWith("file://"))
+            java.io.FileInputStream(java.io.File(uri.removePrefix("file://")))
+        else
+            ctx.contentResolver.openInputStream(Uri.parse(uri))
+                ?: throw Exception("Cannot open: $uri")
+        return stream.use { it.readBytes() }
+    }
+
+    /** Wraps a single image into a one-page A4 PDF, centered and scaled to fit. */
+    private fun imageToPdfBytes(ctx: Context, uri: String): ByteArray {
+        val stream = ctx.contentResolver.openInputStream(Uri.parse(uri))
+            ?: throw Exception("Cannot open image: $uri")
+        val src = stream.use { BitmapFactory.decodeStream(it) }
+            ?: throw Exception("Cannot decode image")
+
+        val pageWidthPt  = 595  // A4 portrait, PostScript points
+        val pageHeightPt = 842
+
+        val pdfDoc   = PdfDocument()
+        val pageInfo = PdfDocument.PageInfo.Builder(pageWidthPt, pageHeightPt, 1).create()
+        val pg       = pdfDoc.startPage(pageInfo)
+        val canvas   = pg.canvas
+        canvas.drawColor(Color.WHITE)
+
+        val scale   = min(pageWidthPt.toFloat() / src.width, pageHeightPt.toFloat() / src.height)
+        val scaledW = src.width  * scale
+        val scaledH = src.height * scale
+        val left    = (pageWidthPt  - scaledW) / 2f
+        val top     = (pageHeightPt - scaledH) / 2f
+        canvas.drawBitmap(src, null, android.graphics.RectF(left, top, left + scaledW, top + scaledH), null)
+        src.recycle()
+
+        pdfDoc.finishPage(pg)
+        val out = ByteArrayOutputStream()
+        pdfDoc.writeTo(out)
+        pdfDoc.close()
+        return out.toByteArray()
+    }
+
+    private fun bitmapToJpegBytes(bitmap: Bitmap, quality: Int = 92): ByteArray {
+        val out = ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
+        return out.toByteArray()
+    }
+
+    // ── Test page ─────────────────────────────────────────────────────────
+
+    private fun buildTestPagePdf(): ByteArray {
+        val pageWidthPt  = 595
+        val pageHeightPt = 842
+        val pdfDoc   = PdfDocument()
+        val pageInfo = PdfDocument.PageInfo.Builder(pageWidthPt, pageHeightPt, 1).create()
+        val pg       = pdfDoc.startPage(pageInfo)
+        drawTestPageContent(pg.canvas, pageWidthPt.toFloat(), pageHeightPt.toFloat())
+        pdfDoc.finishPage(pg)
+        val out = ByteArrayOutputStream()
+        pdfDoc.writeTo(out)
+        pdfDoc.close()
+        return out.toByteArray()
+    }
+
+    private fun buildTestPageBitmap(dpi: Int): Bitmap {
+        val w = mmToPx(210, dpi)
+        val h = mmToPx(297, dpi)
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        drawTestPageContent(Canvas(bmp), w.toFloat(), h.toFloat())
+        return bmp
+    }
+
+    private fun drawTestPageContent(canvas: Canvas, w: Float, h: Float) {
+        canvas.drawColor(Color.WHITE)
+
+        val titlePaint = Paint().apply {
+            color = Color.BLACK
+            textSize = w * 0.05f
+            isFakeBoldText = true
+            textAlign = Paint.Align.CENTER
+        }
+        val bodyPaint = Paint().apply {
+            color = Color.DKGRAY
+            textSize = w * 0.025f
+            textAlign = Paint.Align.CENTER
+        }
+        val borderPaint = Paint().apply {
+            color = Color.BLACK
+            style = Paint.Style.STROKE
+            strokeWidth = w * 0.004f
+        }
+
+        canvas.drawRect(w * 0.08f, h * 0.08f, w * 0.92f, h * 0.92f, borderPaint)
+        canvas.drawText("EPrint Test Page", w / 2f, h * 0.35f, titlePaint)
+        canvas.drawText("If you can read this, printing works.", w / 2f, h * 0.40f, bodyPaint)
+        val timestamp = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+        canvas.drawText(timestamp, w / 2f, h * 0.44f, bodyPaint)
     }
 
     // ── USB helpers ──────────────────────────────────────────────────────
@@ -887,6 +1345,7 @@ class UsbPrinterModule : Module() {
             u32(396, 0)                       // cupsColorOrder (0 = chunky/interleaved)
             u32(400, 19)                      // cupsColorSpace  19 = CUPS_CSPACE_SRGB
             u32(404, 0)                       // cupsCompression (0 = none/uncompressed)
+            u32(408, h)                       // cupsRowCount — required to equal scanline count for uncompressed data
             u32(420, 3)                       // cupsNumColors   (V2) — 3 for RGB
             f32(424, 1.0f)                    // cupsBorderlessScalingFactor
             f32(428, wPts); f32(432, hPts)   // cupsPageSize (V2, PostScript points)
@@ -924,7 +1383,8 @@ class UsbPrinterModule : Module() {
         documentFormat: String,
         copies: Int,
         documentBytes: ByteArray,
-        pageIndices: List<Int> = emptyList()
+        pageIndices: List<Int> = emptyList(),
+        color: Boolean = true
     ): ByteArray {
         val out = ByteArrayOutputStream()
 
@@ -944,6 +1404,7 @@ class UsbPrinterModule : Module() {
         // job-attributes-tag (0x02)
         out.write(0x02)
         if (copies > 1) ippAttrInt(out, "copies", copies)
+        ippAttrStr(out, 0x44, "print-color-mode", if (color) "color" else "monochrome")
 
         // page-ranges: convert 0-based indices to 1-based IPP rangeOfInteger pairs
         if (pageIndices.isNotEmpty()) {
@@ -1001,12 +1462,19 @@ class UsbPrinterModule : Module() {
         out.write(value and 0xFF)
     }
 
-    private fun checkIppResponse(response: ByteArray) {
-        if (response.size < 4) return
-        val status = ((response[2].toInt() and 0xFF) shl 8) or (response[3].toInt() and 0xFF)
-        if (status >= 0x0400) {
-            throw Exception("IPP error status: 0x${status.toString(16)}")
-        }
+    private fun parseIppStatus(response: ByteArray): Int {
+        // A too-short/garbled response (partial read, network glitch) must
+        // read as an error, not success (0x0000) — checkPrinterStatus in
+        // particular would otherwise report the printer as "ready" from a
+        // response that was never actually valid.
+        if (response.size < 4) return 0x0500 // server-error-internal-error
+        return ((response[2].toInt() and 0xFF) shl 8) or (response[3].toInt() and 0xFF)
+    }
+
+    private fun ippErrorMessage(response: ByteArray, status: Int): String {
+        val statusMessage = parseIppAttributeValues(response, "status-message").firstOrNull()
+        val suffix = if (statusMessage != null) " — printer says: \"$statusMessage\"" else " (printer gave no status-message)"
+        return "IPP error status: 0x${status.toString(16)}$suffix"
     }
 
     private fun noResult(msg: String) = mapOf(

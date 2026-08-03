@@ -12,7 +12,6 @@ import {
 import {
   connectToESP32, enableAcceptors, disableAcceptors,
   getPaymentBalance, resetPaymentBalance,
-  getESP32IP, saveESP32IP, loadESP32IP,
 } from '../bluetooth/ESP32Service';
 import { startGCashListener, stopGCashListener } from '../gcash/GCashSMSService';
 import { T, shadow, common } from '../theme';
@@ -35,9 +34,6 @@ export default function PaymentScreen({ navigation, appState, updateAppState }: 
   const [voucherAmount, setVoucherAmount] = useState(0);
   const [processing, setProcessing] = useState(false);
   const [esp32Connected, setEsp32Connected] = useState(false);
-  const [esp32IP, setEsp32IPState] = useState('');
-  const [editingIP, setEditingIP] = useState(false);
-  const [ipInput, setIpInput] = useState('');
   const [insertingCash, setInsertingCash] = useState(false);
   const [waitingGCash, setWaitingGCash] = useState(false);
   const [gcashReceived, setGcashReceived] = useState(0);
@@ -99,7 +95,6 @@ export default function PaymentScreen({ navigation, appState, updateAppState }: 
         if (info) setSubCredits({ remainingBw: info.remainingBw, remainingColor: info.remainingColor });
       });
     }
-    loadESP32IP().then(ip => { setEsp32IPState(ip); setIpInput(ip); });
     connectToESP32().then(setEsp32Connected);
     return () => {
       if (balanceCheckInterval.current) clearInterval(balanceCheckInterval.current);
@@ -217,9 +212,12 @@ export default function PaymentScreen({ navigation, appState, updateAppState }: 
 
   return (
     <SafeAreaView style={styles.screen}>
-      <TouchableOpacity style={common.backBtn} onPress={() => navigation.goBack()} disabled={processing}>
-        <Text style={common.backBtnText}>← Back</Text>
-      </TouchableOpacity>
+      {/* Once paid, there's no going back — only Start Printing should work */}
+      {!paymentComplete && (
+        <TouchableOpacity style={common.backBtn} onPress={() => navigation.goBack()} disabled={processing}>
+          <Text style={common.backBtnText}>← Back</Text>
+        </TouchableOpacity>
+      )}
 
       <View style={styles.main}>
         <Text style={styles.title}>Payment</Text>
@@ -294,12 +292,10 @@ export default function PaymentScreen({ navigation, appState, updateAppState }: 
               >
                 <Text style={[styles.tabText, paymentMethod === 'cash' && styles.tabTextActive]}>💵 Bills / Coins</Text>
               </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.tab, paymentMethod === 'gcash' && styles.tabActive]}
-                onPress={() => setPaymentMethod('gcash')}
-              >
-                <Text style={[styles.tabText, paymentMethod === 'gcash' && styles.tabTextActive]}>📱 GCash</Text>
-              </TouchableOpacity>
+              {/* GCash temporarily offline — unclickable until re-enabled */}
+              <View style={[styles.tab, styles.tabDisabled]}>
+                <Text style={[styles.tabText, styles.tabTextDisabled]}>📱 GCash (Offline)</Text>
+              </View>
             </View>
 
             {/* Voucher */}
@@ -331,46 +327,6 @@ export default function PaymentScreen({ navigation, appState, updateAppState }: 
             {/* Cash payment */}
             {paymentMethod === 'cash' && !paymentComplete && (
               <View style={styles.cashSection}>
-                {/* ESP32 status */}
-                <View style={styles.esp32Row}>
-                  <Text style={esp32Connected ? styles.connectedTxt : styles.disconnectedTxt}>
-                    {esp32Connected ? '🟢 ESP32 Connected' : '🔴 ESP32 Not Connected'}
-                  </Text>
-                  <TouchableOpacity onPress={() => connectToESP32().then(setEsp32Connected)}>
-                    <Text style={styles.retryTxt}>Retry</Text>
-                  </TouchableOpacity>
-                </View>
-
-                {editingIP ? (
-                  <View style={styles.ipRow}>
-                    <TextInput
-                      style={styles.ipInput}
-                      value={ipInput}
-                      onChangeText={setIpInput}
-                      placeholder="192.168.4.1"
-                      keyboardType="numeric"
-                      autoFocus
-                      placeholderTextColor={T.muted}
-                    />
-                    <TouchableOpacity style={styles.ipSaveBtn} onPress={async () => {
-                      await saveESP32IP(ipInput);
-                      setEsp32IPState(ipInput);
-                      setEditingIP(false);
-                      const ok = await connectToESP32();
-                      setEsp32Connected(ok);
-                    }}>
-                      <Text style={styles.ipSaveBtnText}>Save</Text>
-                    </TouchableOpacity>
-                    <TouchableOpacity style={styles.ipCancelBtn} onPress={() => setEditingIP(false)}>
-                      <Text style={styles.ipCancelBtnText}>✕</Text>
-                    </TouchableOpacity>
-                  </View>
-                ) : (
-                  <TouchableOpacity onPress={() => { setIpInput(esp32IP); setEditingIP(true); }}>
-                    <Text style={styles.ipLbl}>ESP32 IP: <Text style={styles.ipVal}>{esp32IP || '—'}</Text>  ✏️</Text>
-                  </TouchableOpacity>
-                )}
-
                 {insertingCash ? (
                   <View style={styles.insertingView}>
                     <Text style={styles.remainingTxt}>
@@ -391,7 +347,7 @@ export default function PaymentScreen({ navigation, appState, updateAppState }: 
                     onPress={startCashInsertion}
                     disabled={!esp32Connected}
                   >
-                    <Text style={styles.insertBtnTxt}>💵 Insert Cash</Text>
+                    <Text style={styles.insertBtnTxt}>💵 Insert Cash/Coins</Text>
                   </TouchableOpacity>
                 )}
               </View>
@@ -519,7 +475,7 @@ const styles = StyleSheet.create({
   main: {
     flex: 1,
     paddingHorizontal: 20,
-    paddingTop: 56,
+    paddingTop: 30,
     paddingBottom: 4,
     gap: 12,
   },
@@ -536,8 +492,8 @@ const styles = StyleSheet.create({
     ...shadow,
   },
   leftContent: {
-    padding: 24,
-    gap: 16,
+    padding: 16,
+    gap: 10,
   },
   rightCard: {
     width: 240,
@@ -547,74 +503,51 @@ const styles = StyleSheet.create({
     gap: 10,
     ...shadow,
   },
-  cardTitle: { fontSize: 15, fontWeight: '800', color: T.navy },
-  tabs: { flexDirection: 'row', gap: 8 },
+  cardTitle: { fontSize: 20, fontWeight: '800', color: T.navy },
+  tabs: { flexDirection: 'row', gap: 6 },
   tab: {
     flex: 1,
-    paddingVertical: 10,
+    paddingVertical: 7,
     borderRadius: 8,
     borderWidth: 1.5,
     borderColor: T.border,
     alignItems: 'center',
   },
   tabActive: { backgroundColor: T.navy, borderColor: T.navy },
-  tabText: { fontSize: 13, fontWeight: '700', color: T.muted },
+  tabText: { fontSize: 15, fontWeight: '700', color: T.muted },
   tabTextActive: { color: '#fff' },
+  tabDisabled: { opacity: 0.5 },
+  tabTextDisabled: { color: T.muted },
   secLabel: {
-    fontSize: 10,
+    fontSize: 9,
     fontWeight: '700',
     color: T.muted,
     letterSpacing: 1,
     textTransform: 'uppercase',
-    marginBottom: 4,
+    marginBottom: 2,
   },
-  voucherSection: { gap: 6 },
-  voucherRow: { flexDirection: 'row', gap: 8 },
+  voucherSection: { gap: 3 },
+  voucherRow: { flexDirection: 'row', gap: 6 },
   voucherInput: {
     flex: 1,
     borderWidth: 1.5,
     borderColor: T.border,
     borderRadius: 8,
-    padding: 10,
-    fontSize: 14,
+    padding: 7,
+    fontSize: 15,
     color: T.navy,
     backgroundColor: T.bg,
   },
   applyBtn: {
     backgroundColor: T.navy,
     borderRadius: 8,
-    paddingHorizontal: 16,
+    paddingHorizontal: 12,
     justifyContent: 'center',
   },
-  applyBtnText: { color: '#fff', fontWeight: '700', fontSize: 13 },
-  errorText: { color: T.danger, fontSize: 12, fontWeight: '600' },
-  successText: { color: T.success, fontSize: 12, fontWeight: '600' },
-  cashSection: { gap: 12 },
-  esp32Row: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  connectedTxt: { fontSize: 12, color: T.success, fontWeight: '600' },
-  disconnectedTxt: { fontSize: 12, color: T.danger, fontWeight: '600' },
-  retryTxt: { fontSize: 12, color: T.navy, textDecorationLine: 'underline' },
-  ipLbl: { fontSize: 12, color: T.muted },
-  ipVal: { color: T.navy, fontWeight: '600' },
-  ipRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
-  ipInput: {
-    flex: 1,
-    borderWidth: 1.5,
-    borderColor: T.border,
-    borderRadius: 8,
-    padding: 8,
-    fontSize: 14,
-    color: T.navy,
-    backgroundColor: T.bg,
-  },
-  ipSaveBtn: { backgroundColor: T.navy, borderRadius: 8, paddingHorizontal: 12, paddingVertical: 8 },
-  ipSaveBtnText: { color: '#fff', fontWeight: '700', fontSize: 13 },
-  ipCancelBtn: { backgroundColor: T.bg, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 8, borderWidth: 1, borderColor: T.border },
-  ipCancelBtnText: { color: T.muted, fontSize: 13 },
+  applyBtnText: { color: '#fff', fontWeight: '700', fontSize: 12 },
+  errorText: { color: T.danger, fontSize: 11, fontWeight: '600' },
+  successText: { color: T.success, fontSize: 11, fontWeight: '600' },
+  cashSection: { gap: 8 },
   insertBtn: {
     backgroundColor: T.navy,
     borderRadius: 12,
@@ -670,35 +603,35 @@ const styles = StyleSheet.create({
     borderColor: 'rgba(239,68,68,0.25)',
   },
   cancelGCashTxt: { color: '#b91c1c', fontWeight: '700' },
-  paidSection: { gap: 12, alignItems: 'center' },
-  paidIcon: { fontSize: 44 },
+  paidSection: { gap: 6, alignItems: 'center' },
+  paidIcon: { fontSize: 30 },
   paidTitle: { fontSize: 20, fontWeight: '800', color: T.success },
   paidRow: { flexDirection: 'row', justifyContent: 'space-between', width: '100%' },
-  paidLbl: { fontSize: 14, color: T.muted, fontWeight: '600' },
-  paidVal: { fontSize: 14, fontWeight: '700', color: T.navy },
+  paidLbl: { fontSize: 12, color: T.muted, fontWeight: '600' },
+  paidVal: { fontSize: 12, fontWeight: '700', color: T.navy },
   changeVoucher: {
     backgroundColor: T.bg,
     borderRadius: 10,
-    padding: 14,
+    padding: 8,
     alignItems: 'center',
     width: '100%',
-    gap: 4,
+    gap: 2,
     borderWidth: 1.5,
     borderColor: T.gold,
   },
-  changeTitle: { fontSize: 13, fontWeight: '700', color: T.navy },
-  changeCode: { fontSize: 20, fontWeight: '800', color: T.navy, letterSpacing: 2 },
-  changeAmt: { fontSize: 18, fontWeight: '700', color: T.success },
-  changeWarn: { fontSize: 11, color: T.danger, textAlign: 'center' },
+  changeTitle: { fontSize: 20, fontWeight: '700', color: T.navy },
+  changeCode: { fontSize: 40, fontWeight: '800', color: T.navy, letterSpacing: 1.5 },
+  changeAmt: { fontSize: 20, fontWeight: '700', color: T.success },
+  changeWarn: { fontSize: 15, color: T.danger, textAlign: 'center' },
   printBtn: {
     backgroundColor: T.navy,
     borderRadius: 12,
-    paddingVertical: 14,
+    paddingVertical: 10,
     paddingHorizontal: 32,
     alignItems: 'center',
     width: '100%',
   },
-  printBtnTxt: { color: '#fff', fontSize: 16, fontWeight: '700' },
+  printBtnTxt: { color: '#fff', fontSize: 20, fontWeight: '700' },
   sumRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',

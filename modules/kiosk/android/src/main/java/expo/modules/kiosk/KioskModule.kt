@@ -10,10 +10,20 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.Settings
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 
 class KioskModule : Module() {
+  private fun hideSystemBars(activity: Activity) {
+    WindowCompat.setDecorFitsSystemWindows(activity.window, false)
+    val controller = WindowInsetsControllerCompat(activity.window, activity.window.decorView)
+    controller.hide(WindowInsetsCompat.Type.systemBars())
+    controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+  }
+
   override fun definition() = ModuleDefinition {
     Name("Kiosk")
 
@@ -38,6 +48,12 @@ class KioskModule : Module() {
       val component = ComponentName(ctx, DeviceAdminReceiver::class.java)
       dpm.setLockTaskPackages(component, arrayOf(ctx.packageName))
       activity.startLockTask()
+      // Re-locking after an Admin session is pure JS navigation within the
+      // same Activity — Android's onWindowFocusChanged (which is what
+      // normally reapplies the hidden nav/status bars) never fires for that,
+      // so without this, re-entering kiosk mode after logout leaves the
+      // system bars visible even though Home/Recents are still blocked.
+      hideSystemBars(activity)
       true
     }
 

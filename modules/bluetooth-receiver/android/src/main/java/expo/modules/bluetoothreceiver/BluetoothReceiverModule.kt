@@ -2,11 +2,14 @@ package expo.modules.bluetoothreceiver
 
 import android.Manifest
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothServerSocket
 import android.bluetooth.BluetoothSocket
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.media.MediaScannerConnection
 import android.net.Uri
@@ -41,11 +44,39 @@ class BluetoothReceiverModule : Module() {
     @Volatile private var waitingForAccept = false
     @Volatile private var obexReceiving    = false
 
+    // ── System notification path state ──────────────────────────────────────
+    // When the sender uses the phone's normal Share → Bluetooth flow, Android's
+    // own Bluetooth Share service (not our OBEX server below) handles the actual
+    // transfer, and we only see it via BluetoothAcceptService intercepting its
+    // notifications. That gives us name/totalBytes up front but no byte-level
+    // progress callbacks — startProgressPolling() fills that gap by watching the
+    // file grow on disk after Accept is sent.
+    @Volatile private var lastIncomingName: String = ""
+    @Volatile private var lastIncomingTotalBytes: Long = 0L
+
+    // ── Pairing auto-accept ──────────────────────────────────────────────────
+    // A kiosk has no one to tap "Pair" on its screen. Sending phones use their
+    // own OS Bluetooth Share flow, which requires bonding before it will push a
+    // file — this is enforced entirely on the SENDER's side and can't be
+    // skipped from here. What we CAN do is make sure the kiosk's own end of
+    // that pairing prompt never needs a human: auto-confirm it the instant it
+    // fires. This needs BLUETOOTH_PRIVILEGED, which regular apps can't be
+    // granted — it's declared defensively and this is a best-effort no-op
+    // (falls back to the normal system pairing dialog) on builds that don't
+    // grant it, e.g. because this app isn't a Device Owner on this device.
+    private var pairingReceiver: BroadcastReceiver? = null
+
     // ── FileObserver / completion tracking ────────────────────────────────────
+    // Folder name/case varies by OEM Bluetooth Share implementation (confirmed on
+    // this device: lowercase "bluetooth", not "Bluetooth" — Linux filesystems are
+    // case-sensitive, so watching the wrong case means the file is never found and
+    // onFileReceived never fires, leaving the UI stuck on "Receiving...".
     private val WATCH_DIRS = listOf(
         "/storage/emulated/0/Download",
         "/storage/emulated/0/Bluetooth",
+        "/storage/emulated/0/bluetooth",
         "/storage/emulated/0/Download/Bluetooth",
+        "/storage/emulated/0/Download/bluetooth",
     )
     private val fileObservers = mutableListOf<FileObserver>()
 
@@ -134,6 +165,65 @@ class BluetoothReceiverModule : Module() {
         AsyncFunction("isEnabled") { promise: Promise ->
             promise.resolve(getBluetoothAdapter()?.isEnabled == true)
         }
+        // Kiosk has no one around to open Settings and flip Bluetooth on manually.
+        // Try a silent enable first (works without any dialog on many devices/OS
+        // versions when the app holds BLUETOOTH_ADMIN, which this app always does).
+        // If that doesn't take within a few seconds (newer Android increasingly
+        // blocks silent radio toggling), fall back to the one-tap system
+        // "Allow Bluetooth?" dialog — still zero manual Settings navigation.
+        AsyncFunction("enableBluetooth") { promise: Promise ->
+            try {
+                val adapter = getBluetoothAdapter()
+                if (adapter == null) { promise.resolve(false); return@AsyncFunction }
+                if (adapter.isEnabled) { promise.resolve(true); return@AsyncFunction }
+
+                @Suppress("DEPRECATION")
+                try { adapter.enable() } catch (_: Exception) {}
+
+                var waited = 0
+                while (!adapter.isEnabled && waited < 3000) {
+                    Thread.sleep(200)
+                    waited += 200
+                }
+
+                if (adapter.isEnabled) {
+                    promise.resolve(true)
+                    return@AsyncFunction
+                }
+
+                val ctx = appContext.reactContext
+                if (ctx == null) { promise.resolve(false); return@AsyncFunction }
+                ctx.startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                })
+
+                // The request-enable dialog is async (user taps Allow) — give it a
+                // few more seconds in case it resolves quickly, otherwise the
+                // caller should just re-check isEnabled() after showing its own UI.
+                waited = 0
+                while (!adapter.isEnabled && waited < 5000) {
+                    Thread.sleep(300)
+                    waited += 300
+                }
+                promise.resolve(adapter.isEnabled)
+            } catch (e: Exception) {
+                promise.reject("BT_ENABLE_ERR", e.message ?: "Could not enable Bluetooth", e)
+            }
+        }
+        // Security posture for a public kiosk: Bluetooth should only be radiating
+        // while the Bluetooth screen is actually in use, not sitting on/discoverable
+        // at all times. Called when leaving that screen.
+        AsyncFunction("disableBluetooth") { promise: Promise ->
+            try {
+                val adapter = getBluetoothAdapter()
+                if (adapter == null || !adapter.isEnabled) { promise.resolve(true); return@AsyncFunction }
+                @Suppress("DEPRECATION")
+                adapter.disable()
+                promise.resolve(true)
+            } catch (e: Exception) {
+                promise.reject("BT_DISABLE_ERR", e.message ?: "Could not disable Bluetooth", e)
+            }
+        }
         AsyncFunction("requestDiscoverable") { seconds: Int, promise: Promise ->
             try {
                 val ctx = appContext.reactContext ?: throw Exception("No context")
@@ -154,6 +244,8 @@ class BluetoothReceiverModule : Module() {
                 try { getBluetoothAdapter()?.name = "EPrint Bluetooth" } catch (_: Exception) {}
 
                 BluetoothAcceptService.onIncoming = { name, totalBytes ->
+                    lastIncomingName = name
+                    lastIncomingTotalBytes = totalBytes
                     sendEvent("onIncomingTransfer", mapOf("name" to name, "totalBytes" to totalBytes))
                 }
 
@@ -169,6 +261,7 @@ class BluetoothReceiverModule : Module() {
                     }
                 }
 
+                registerPairingAutoAccept()
                 startObexServer()
                 startFileObservers()
                 promise.resolve(true)
@@ -182,9 +275,13 @@ class BluetoothReceiverModule : Module() {
         // ── Accept ─────────────────────────────────────────────────────────
         AsyncFunction("acceptTransfer") { promise: Promise ->
             if (waitingForAccept) acceptQueue.offer(true, 2, TimeUnit.SECONDS)
+            val viaSystemNotification = BluetoothAcceptService.pendingAccept != null
             BluetoothAcceptService.transferAccepted = true   // allow completion notification
             try { BluetoothAcceptService.pendingAccept?.send() } catch (_: Exception) {}
             BluetoothAcceptService.pendingAccept = null
+            // Only the system-notification path needs polling — our own OBEX
+            // server already reports real byte-level progress directly.
+            if (viaSystemNotification) startProgressPolling(lastIncomingName, lastIncomingTotalBytes)
             promise.resolve(true)
         }
 
@@ -265,6 +362,32 @@ class BluetoothReceiverModule : Module() {
             }
         } catch (_: Exception) {}
         finally { obexReceiving = false; waitingForAccept = false; try { socket.close() } catch (_: Exception) {} }
+    }
+
+    // ── Progress polling (system-notification path only) ──────────────────────
+    // Android's own Bluetooth Share service writes the incoming file to one of
+    // WATCH_DIRS progressively as bytes arrive, but never tells us how far
+    // along it is. Poll the file's growing size on disk as a stand-in for real
+    // byte-level progress callbacks.
+    private fun startProgressPolling(fileName: String, totalBytes: Long) {
+        if (fileName.isEmpty() || totalBytes <= 0) return
+        val startedAt = System.currentTimeMillis()
+        Thread {
+            var lastSize = -1L
+            while (System.currentTimeMillis() - startedAt < 120_000L) {
+                val file = WATCH_DIRS.map { File(it, fileName) }.firstOrNull { it.exists() }
+                if (file != null) {
+                    val size = file.length()
+                    if (size != lastSize) {
+                        lastSize = size
+                        val pct = (size.toDouble() / totalBytes).coerceIn(0.0, 1.0)
+                        sendEvent("onFileProgress", mapOf("progress" to pct, "received" to size, "total" to totalBytes))
+                        if (size >= totalBytes) return@Thread
+                    }
+                }
+                Thread.sleep(300)
+            }
+        }.apply { isDaemon = true; start() }
     }
 
     // ── FileObserver ──────────────────────────────────────────────────────────
@@ -354,11 +477,8 @@ class BluetoothReceiverModule : Module() {
 
     private fun emitFileByName(ctx: Context, name: String) {
         val mime = guessMime(name)
-        val fullPath = listOf(
-            "/storage/emulated/0/Download/$name",
-            "/storage/emulated/0/Bluetooth/$name",
-            "/storage/emulated/0/Download/Bluetooth/$name",
-        ).firstOrNull { File(it).run { exists() && length() > 0 } }
+        val fullPath = WATCH_DIRS.map { "$it/$name" }
+            .firstOrNull { File(it).run { exists() && length() > 0 } }
             ?: "/storage/emulated/0/Download/$name"
 
         val file = File(fullPath)
@@ -460,6 +580,47 @@ class BluetoothReceiverModule : Module() {
         for (obs in fileObservers) try { obs.stopWatching() } catch (_: Exception) {}
         fileObservers.clear(); emittedNames.clear()
         closeWriteLastMs.clear(); closeWriteMonitoring.clear()
+        unregisterPairingAutoAccept()
+    }
+
+    private fun registerPairingAutoAccept() {
+        try { registerPairingAutoAcceptUnsafe() } catch (_: Exception) { /* best-effort only */ }
+    }
+
+    private fun registerPairingAutoAcceptUnsafe() {
+        unregisterPairingAutoAccept()
+        val ctx = appContext.reactContext ?: return
+
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (intent.action != BluetoothDevice.ACTION_PAIRING_REQUEST) return
+                val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
+                val variant = intent.getIntExtra(BluetoothDevice.EXTRA_PAIRING_VARIANT, BluetoothDevice.ERROR)
+                try {
+                    when (variant) {
+                        BluetoothDevice.PAIRING_VARIANT_PIN ->
+                            device.setPin("0000".toByteArray())
+                        else ->
+                            // Covers PAIRING_VARIANT_PASSKEY_CONFIRMATION / CONSENT — the
+                            // common case for modern phones using Secure Simple Pairing.
+                            device.setPairingConfirmation(true)
+                    }
+                    abortBroadcast()
+                } catch (_: SecurityException) {
+                    // BLUETOOTH_PRIVILEGED not actually granted on this build/device —
+                    // fall through and let the normal system pairing dialog show, same
+                    // as before this feature existed.
+                } catch (_: Exception) { /* ignore — no worse than not having this receiver */ }
+            }
+        }
+        pairingReceiver = receiver
+        ctx.registerReceiver(receiver, IntentFilter(BluetoothDevice.ACTION_PAIRING_REQUEST))
+    }
+
+    private fun unregisterPairingAutoAccept() {
+        val receiver = pairingReceiver ?: return
+        pairingReceiver = null
+        try { appContext.reactContext?.unregisterReceiver(receiver) } catch (_: Exception) {}
     }
 
     private fun guessMime(name: String) = when {

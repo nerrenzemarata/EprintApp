@@ -37,6 +37,14 @@ export const BluetoothReceiver = {
   isEnabled(): Promise<boolean> {
     return BluetoothReceiverNative.isEnabled();
   },
+  /** Tries to turn Bluetooth on without the user going into Settings — silent enable first, then a one-tap system dialog as fallback. */
+  enableBluetooth(): Promise<boolean> {
+    return BluetoothReceiverNative.enableBluetooth();
+  },
+  /** Turns Bluetooth back off — call when leaving the Bluetooth screen so the radio isn't left on/discoverable at all times. */
+  disableBluetooth(): Promise<boolean> {
+    return BluetoothReceiverNative.disableBluetooth();
+  },
   requestDiscoverable(seconds = 300): Promise<boolean> {
     return BluetoothReceiverNative.requestDiscoverable(seconds);
   },

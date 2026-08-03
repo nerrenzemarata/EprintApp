@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { NavigationContainer, NavigationState, createNavigationContainerRef } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
-import { ActivityIndicator, View, Alert } from 'react-native';
+import { ActivityIndicator, View, Alert, PermissionsAndroid, Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { FileServer, FsRemotePrint } from './modules/file-server';
 import { RootStackParamList } from './src/types';
@@ -9,6 +9,9 @@ import { RootStackParamList } from './src/types';
 const navigationRef = createNavigationContainerRef<RootStackParamList>();
 
 import { initDatabase } from './src/database';
+import { startAdminServer } from './src/services/adminServer';
+import { isAutoDetectEnabled, startAutoDetectLoop } from './src/services/readinessCheck';
+import { sweepAbandonedUploads } from './src/services/fileCleanup';
 import { AppState, PrintOptions } from './src/types';
 
 const NAV_STATE_KEY = 'NAV_STATE';
@@ -88,6 +91,17 @@ export default function App() {
     const init = async () => {
       await initDatabase();
       setDbReady(true);
+      // Always-on so the tablet's price/vouchers/etc. can be managed from a
+      // phone on the same WiFi at any time, not just while Admin is open.
+      startAdminServer().catch(() => {});
+      isAutoDetectEnabled().then(on => { if (on) startAutoDetectLoop(); }).catch(() => {});
+      sweepAbandonedUploads().catch(() => {});
+      // Requested silently at boot so SMS alerts (printer/ESP32/jam/low-ink)
+      // can fire the moment a problem happens, without interrupting a
+      // customer mid-flow to ask for permission later.
+      if (Platform.OS === 'android') {
+        PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.SEND_SMS).catch(() => {});
+      }
       try {
         const saved = await AsyncStorage.getItem(NAV_STATE_KEY);
         if (saved) {
@@ -95,11 +109,12 @@ export default function App() {
         }
       } catch (_) {}
       setNavReady(true);
-      // Kiosk mode disabled during development
-      // try {
-      //   const isOwner = await Kiosk.isDeviceOwner();
-      //   if (isOwner) await Kiosk.startLockTask();
-      // } catch (_) {}
+      // Lock into kiosk mode on launch — only Admin login (see AdminLoginScreen)
+      // can exit it. No-ops harmlessly if this device isn't Device Owner yet.
+      try {
+        const isOwner = await Kiosk.isDeviceOwner();
+        if (isOwner) await Kiosk.startLockTask();
+      } catch (_) {}
     };
     init();
   }, []);

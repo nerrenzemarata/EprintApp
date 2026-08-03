@@ -7,6 +7,7 @@
  */
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { FileServer } from '../../modules/file-server';
 
 const DEFAULT_IP   = '192.168.0.100';  // ESP32 on local network
 const PORT         = 8765;
@@ -35,6 +36,66 @@ export const saveESP32IP = async (ip: string) => {
 };
 
 export const getESP32IP = () => esp32IP;
+
+// ── Discovery ─────────────────────────────────────────────────────
+// The ESP32 has no mDNS advertisement (no firmware source in this repo to
+// add it to), so instead of Bonjour-style discovery like the printer uses,
+// probe the phone's own /24 subnet for anything with an open WebSocket on
+// PORT — whatever answers is the ESP32. Run in parallel batches so a full
+// 254-address sweep takes a few seconds instead of over a minute serially.
+const probeHost = (host: string, timeoutMs: number): Promise<string | null> => {
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = (result: string | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { ws.close(); } catch (_) {}
+      resolve(result);
+    };
+    const ws = new WebSocket(`ws://${host}:${PORT}`);
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    ws.onopen  = () => finish(host);
+    ws.onerror = () => finish(null);
+  });
+};
+
+/** Quick single-host check — used by the admin "auto-detect readiness" toggle. */
+export const checkESP32Reachable = (ip: string, timeoutMs: number = 2500): Promise<boolean> =>
+  probeHost(ip, timeoutMs).then(result => result !== null);
+
+export const discoverESP32Devices = async (
+  onProgress?: (scanned: number, total: number) => void
+): Promise<string[]> => {
+  let myIp = '';
+  try { myIp = await FileServer.getLocalIp(); } catch (_) {}
+  const parts = myIp.split('.');
+  if (parts.length !== 4) return [];
+  const prefix = `${parts[0]}.${parts[1]}.${parts[2]}`;
+
+  const found: string[] = [];
+  const BATCH = 24;
+  const TIMEOUT_MS = 400;
+  let scanned = 0;
+
+  for (let start = 1; start <= 254; start += BATCH) {
+    const end = Math.min(start + BATCH, 255);
+    const batch: Promise<void>[] = [];
+    for (let i = start; i < end; i++) {
+      const host = `${prefix}.${i}`;
+      if (host === myIp) continue;
+      batch.push(
+        probeHost(host, TIMEOUT_MS).then(result => {
+          if (result) found.push(result);
+        })
+      );
+    }
+    await Promise.all(batch);
+    scanned = end - 1;
+    onProgress?.(scanned, 254);
+  }
+  return found;
+};
 
 // ── Balance (mirrors PaymentManager.currentBalance) ───────────────
 

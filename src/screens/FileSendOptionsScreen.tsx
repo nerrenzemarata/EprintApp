@@ -1,6 +1,6 @@
 import React from 'react';
 import {
-  View, Text, TouchableOpacity, StyleSheet, SafeAreaView,
+  View, Text, TouchableOpacity, StyleSheet, SafeAreaView, Alert,
 } from 'react-native';
 import Svg, { Rect, Path, Circle } from 'react-native-svg';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
@@ -57,6 +57,14 @@ function QrIcon() {
 }
 
 export default function FileSendOptionsScreen({ navigation }: Props) {
+  const handleBluetoothPress = () => {
+    Alert.alert(
+      'Bluetooth Under Maintenance',
+      'Bluetooth file transfer is temporarily unavailable. Please use QR Code instead.',
+      [{ text: 'OK' }]
+    );
+  };
+
   return (
     <SafeAreaView style={styles.screen}>
       <HexBackground />
@@ -84,10 +92,10 @@ export default function FileSendOptionsScreen({ navigation }: Props) {
             <Text style={styles.optDesc}>Insert your USB flash drive</Text>
           </TouchableOpacity>
 
-          {/* Bluetooth */}
+          {/* Bluetooth — under maintenance, confirm before proceeding */}
           <TouchableOpacity
             style={styles.optBtn}
-            onPress={() => navigation.navigate('Bluetooth')}
+            onPress={handleBluetoothPress}
             activeOpacity={0.85}
           >
             <View style={styles.optIcon}>
@@ -126,10 +134,10 @@ const styles = StyleSheet.create({
   main: {
     flex: 1,
     alignItems: 'center',
-    justifyContent: 'center',
+    justifyContent: 'flex-start',
     paddingHorizontal: 60,
     paddingBottom: 20,
-    paddingTop: 60,
+    paddingTop: 120,
     gap: 20,
   },
   title: {

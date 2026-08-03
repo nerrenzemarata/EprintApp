@@ -200,7 +200,7 @@ export default function FileSelectionScreen({ navigation, route, appState, updat
               <Text style={styles.emptyIcon}>💾</Text>
               <Text style={styles.emptyTitle}>No Printable Files</Text>
               <Text style={styles.emptySub}>
-                No PDF, Word, or image files found.{'\n'}Check the USB drive and try again.
+                No PDF files found.{'\n'}Only PDF files can be printed from USB drives.
               </Text>
               <TouchableOpacity style={styles.retryBtn} onPress={loadFiles}>
                 <Text style={styles.retryBtnText}>Refresh</Text>

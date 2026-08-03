@@ -295,13 +295,10 @@ export default function SubscriptionScreen({ navigation, appState }: Props) {
               >
                 <Text style={[styles.tabText, payMethod === 'cash' && styles.tabTextActive]}>💵 Bills / Coins</Text>
               </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.tab, payMethod === 'gcash' && styles.tabActive]}
-                onPress={() => setPayMethod('gcash')}
-                disabled={stage !== 'idle'}
-              >
-                <Text style={[styles.tabText, payMethod === 'gcash' && styles.tabTextActive]}>📱 GCash</Text>
-              </TouchableOpacity>
+              {/* GCash temporarily offline — unclickable until re-enabled */}
+              <View style={[styles.tab, styles.tabDisabled]}>
+                <Text style={[styles.tabText, styles.tabTextDisabled]}>📱 GCash (Offline)</Text>
+              </View>
             </View>
 
             {/* Cash */}
@@ -483,6 +480,8 @@ const styles = StyleSheet.create({
   tabActive:     { backgroundColor: DARK, borderColor: DARK },
   tabText:       { fontSize: 13, fontWeight: '700', color: MUTED },
   tabTextActive: { color: '#fff' },
+  tabDisabled:     { opacity: 0.5 },
+  tabTextDisabled: { color: MUTED },
 
   methodSection: { gap: 12 },
   esp32Row:  { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },

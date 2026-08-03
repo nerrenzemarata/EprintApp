@@ -5,10 +5,10 @@
 5    <uses-sdk android:minSdkVersion="21" />
 6
 7    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
-7-->C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-storage\android\src\main\AndroidManifest.xml:3:3-78
-7-->C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-storage\android\src\main\AndroidManifest.xml:3:20-75
+7-->C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\usb-storage\android\src\main\AndroidManifest.xml:3:3-78
+7-->C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\usb-storage\android\src\main\AndroidManifest.xml:3:20-75
 8    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
-8-->C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-storage\android\src\main\AndroidManifest.xml:4:3-80
-8-->C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-storage\android\src\main\AndroidManifest.xml:4:20-77
+8-->C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\usb-storage\android\src\main\AndroidManifest.xml:4:3-80
+8-->C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\usb-storage\android\src\main\AndroidManifest.xml:4:20-77
 9
 10</manifest>

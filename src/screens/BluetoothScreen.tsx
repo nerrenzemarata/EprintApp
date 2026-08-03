@@ -20,10 +20,9 @@ type Props = {
 };
 
 // 'storage_setup' = one-time: user must grant All Files Access (MANAGE_EXTERNAL_STORAGE)
-// 'notif_setup'   = one-time: user must enable notification access for in-app accept
 // 'incoming'      = someone is trying to send → show Accept / Decline in app
 // 'receiving'     = accepted, transfer in progress
-type Stage = 'setup' | 'storage_setup' | 'notif_setup' | 'waiting' | 'incoming' | 'receiving' | 'error';
+type Stage = 'setup' | 'storage_setup' | 'waiting' | 'incoming' | 'receiving' | 'error';
 
 export default function BluetoothScreen({ navigation, route, updateAppState }: Props) {
   const templateMode = route?.params?.templateMode  ?? false;
@@ -86,8 +85,13 @@ export default function BluetoothScreen({ navigation, route, updateAppState }: P
         );
       }
 
-      const enabled = await BluetoothReceiver.isEnabled();
-      if (!enabled) throw new Error('Bluetooth is off. Turn it on in Android Settings, then Try Again.');
+      let enabled = await BluetoothReceiver.isEnabled();
+      if (!enabled) {
+        // Kiosk has no one around to open Settings manually — try to turn it
+        // on ourselves (silent enable, falling back to a one-tap system dialog).
+        enabled = await BluetoothReceiver.enableBluetooth();
+      }
+      if (!enabled) throw new Error('Could not turn on Bluetooth automatically. Turn it on in Android Settings, then Try Again.');
 
       // Check All Files Access — needed so Bluetooth-received files can be copied to app cache
       const hasStorage = await BluetoothReceiver.isStorageManagerEnabled();
@@ -96,13 +100,20 @@ export default function BluetoothScreen({ navigation, route, updateAppState }: P
         return;
       }
 
-      // Check notification access — needed so accept prompt appears in-app, not at top
-      const hasNotifAccess = await BluetoothReceiver.isNotificationAccessEnabled();
-      if (!hasNotifAccess) {
-        setStageSync('notif_setup');
-        return;
-      }
+      // Notification access (lets BluetoothAcceptService forward the system's
+      // own Accept/Decline for nicer progress reporting) is opportunistic only —
+      // no setup screen or gate for it. If it was already granted previously it
+      // just works silently; if not, the kiosk still proceeds and relies on the
+      // OBEX server + folder watcher.
+      await proceedToWatching();
+    } catch (e: any) {
+      setErrorMsg(e?.message ?? 'Bluetooth setup failed.');
+      setStageSync('error');
+    }
+  }, [setStageSync]);
 
+  const proceedToWatching = useCallback(async () => {
+    try {
       const name = await BluetoothReceiver.getDeviceName();
       setDeviceName(name);
 
@@ -203,6 +214,9 @@ export default function BluetoothScreen({ navigation, route, updateAppState }: P
     return () => {
       subsRef.current.forEach(s => s.remove());
       BluetoothReceiver.stopWatching().catch(() => {});
+      // Security: only radiate/be discoverable while this screen is open —
+      // turn Bluetooth back off the moment the kiosk leaves it.
+      BluetoothReceiver.disableBluetooth().catch(() => {});
     };
   }, [init]);
 
@@ -293,36 +307,6 @@ export default function BluetoothScreen({ navigation, route, updateAppState }: P
               </>
             )}
 
-            {/* ── One-time notification access setup ── */}
-            {stage === 'notif_setup' && (
-              <>
-                <View style={styles.errCircle}>
-                  <Text style={styles.errIcon}>🔔</Text>
-                </View>
-                <Text style={styles.statusTitle}>One-time setup needed</Text>
-                <Text style={[styles.statusSub, { textAlign: 'center', paddingHorizontal: 8 }]}>
-                  To show the Accept button inside this app (instead of the Android notification bar),
-                  EPrint needs <Text style={{ fontWeight: '800', color: T.navy }}>Notification access</Text>.
-                </Text>
-                <View style={styles.infoBox}>
-                  <Text style={styles.infoText}>
-                    1. Tap the button below{'\n'}
-                    2. Find <Text style={{ fontWeight: '800' }}>EPrint</Text> in the list{'\n'}
-                    3. Toggle it <Text style={{ fontWeight: '800' }}>ON</Text>{'\n'}
-                    4. Come back here and tap Try Again
-                  </Text>
-                </View>
-                <TouchableOpacity
-                  style={styles.acceptBtn}
-                  onPress={async () => { await BluetoothReceiver.openNotificationSettings(); }}
-                >
-                  <Text style={styles.acceptBtnText}>Open Notification Settings</Text>
-                </TouchableOpacity>
-                <TouchableOpacity style={styles.secondaryBtn} onPress={init}>
-                  <Text style={styles.secondaryBtnText}>Try Again</Text>
-                </TouchableOpacity>
-              </>
-            )}
 
             {/* ── Waiting ── */}
             {stage === 'waiting' && (
@@ -337,8 +321,8 @@ export default function BluetoothScreen({ navigation, route, updateAppState }: P
                 </View>
                 <View style={styles.infoBox}>
                   <Text style={styles.infoText}>
-                    📡  <Text style={{ fontWeight: '800' }}>No pairing needed.</Text>
-                    {'  '}Send a file to <Text style={{ fontWeight: '800' }}>{deviceName}</Text> and an Accept prompt will appear here.
+                    📡  Send a file to <Text style={{ fontWeight: '800' }}>{deviceName}</Text> and an Accept prompt will appear here.
+                    {'  '}First time pairing with a phone? Just confirm the code shown — the kiosk accepts it automatically.
                   </Text>
                 </View>
               </>
@@ -429,10 +413,11 @@ export default function BluetoothScreen({ navigation, route, updateAppState }: P
 
             {[
               { n: '1', title: 'Turn on Bluetooth', desc: 'On your phone, go to Settings → Bluetooth and make sure it is on.' },
-              { n: '2', title: `Find "${deviceName}"`, desc: 'Scan for Bluetooth devices. No pairing needed — just select the kiosk.' },
-              { n: '3', title: 'Share the file', desc: 'Open the file → tap Share → Bluetooth → select this kiosk.' },
-              { n: '4', title: 'Accept in this screen', desc: 'An Accept prompt will appear on this screen. Tap Accept File to start receiving.' },
-              { n: '5', title: 'Auto-print', desc: 'After the file is received you will be taken directly to Print Options.' },
+              { n: '2', title: `Find "${deviceName}"`, desc: 'Scan for Bluetooth devices and select the kiosk.' },
+              { n: '3', title: 'Pair if asked (first time only)', desc: 'Your phone may show a pairing code — just confirm it. Not needed again after that.' },
+              { n: '4', title: 'Share the file', desc: 'Open the file → tap Share → Bluetooth → select this kiosk.' },
+              { n: '5', title: 'Accept in this screen', desc: 'An Accept prompt will appear on this screen. Tap Accept File to start receiving.' },
+              { n: '6', title: 'Auto-print', desc: 'After the file is received you will be taken directly to Print Options.' },
             ].map(step => (
               <View key={step.n} style={styles.howStep}>
                 <View style={styles.howNum}>

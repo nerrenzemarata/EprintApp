@@ -17,13 +17,9 @@ export interface UsbFile {
   mimeType: string;
 }
 
+// PDF only from USB drives, by design — see the native UsbStorageModule for why.
 const PRINTABLE_EXT: Record<string, string> = {
-  pdf:  'application/pdf',
-  jpg:  'image/jpeg',
-  jpeg: 'image/jpeg',
-  png:  'image/png',
-  doc:  'application/msword',
-  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  pdf: 'application/pdf',
 };
 
 function extOf(name: string) {

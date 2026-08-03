@@ -40,7 +40,7 @@ export default function QrScreen({ navigation, route, appState, updateAppState }
   const [ssid, setSsid]         = useState('');
   const [password, setPassword] = useState('');
   const [ip, setIp]             = useState('');
-  const [token]                 = useState(makeToken);
+  const [token, setToken]       = useState(makeToken);
   const [errorMsg, setErrorMsg] = useState('');
   const [uploadName, setUploadName] = useState('');
   const [uploadPct, setUploadPct]   = useState(0);
@@ -58,11 +58,11 @@ export default function QrScreen({ navigation, route, appState, updateAppState }
   }, []);
 
   useEffect(() => {
-    startSession();
+    startSession(token);
     return () => stopSession();
   }, []);
 
-  const startSession = async () => {
+  const startSession = async (currentToken: string) => {
     setPhase('starting');
     try {
       // 1. Request hotspot permission (NEARBY_WIFI_DEVICES on Android 13+, FINE_LOCATION on 8-12)
@@ -91,12 +91,20 @@ export default function QrScreen({ navigation, route, appState, updateAppState }
       setIp((info.ip && info.ip !== '0.0.0.0') ? info.ip : '192.168.49.1');
 
       // 3. Start HTTP server with session token
-      await FileServer.start(PORT, token);
+      await FileServer.start(PORT, currentToken);
 
       // 4. Listen for uploads
       subsRef.current.push(
         FileServer.onFileReceived(async (file: FsFile) => {
           setPhase('done');
+          // Tear down the hotspot the instant the file is in — don't wait for
+          // the screen to unmount (Back press or delayed auto-navigate below).
+          // This gives WiFi the earliest possible head start to reconnect so
+          // the ESP32 cash acceptor is reachable again by the time the user
+          // reaches Payment.
+          FileServer.stop().catch(() => {});
+          FileServer.stopHotspot().catch(() => {});
+
           if (photo2x2Mode) {
             try {
               const ext = file.name.split('.').pop()?.toLowerCase();
@@ -169,6 +177,15 @@ export default function QrScreen({ navigation, route, appState, updateAppState }
     navigation.goBack();
   };
 
+  // Fully fresh hotspot + token, in case the phone can't join the shown
+  // network or the upload page stops responding.
+  const handleRegenerate = async () => {
+    await stopSession();
+    const newToken = makeToken();
+    setToken(newToken);
+    await startSession(newToken);
+  };
+
   const wifiQr  = `WIFI:T:WPA;S:${ssid};P:${password};;`;
   const uploadQr = `http://${ip}:${PORT}/?t=${token}`;
 
@@ -178,7 +195,7 @@ export default function QrScreen({ navigation, route, appState, updateAppState }
       <SafeAreaView style={styles.screen}>
         <View style={styles.center}>
           <ActivityIndicator size="large" color={NAVY} />
-          <Text style={styles.startingText}>Starting hotspot…</Text>
+          <Text style={styles.startingText}>Generating QR…</Text>
         </View>
         <StepBar active={1} />
       </SafeAreaView>
@@ -195,7 +212,7 @@ export default function QrScreen({ navigation, route, appState, updateAppState }
           <Text style={styles.errorIcon}>⚠️</Text>
           <Text style={styles.errorTitle}>Hotspot Error</Text>
           <Text style={styles.errorMsg}>{errorMsg}</Text>
-          <TouchableOpacity style={styles.retryBtn} onPress={startSession}>
+          <TouchableOpacity style={styles.retryBtn} onPress={() => startSession(token)}>
             <Text style={styles.retryText}>Try Again</Text>
           </TouchableOpacity>
         </View>
@@ -323,9 +340,14 @@ export default function QrScreen({ navigation, route, appState, updateAppState }
             </View>
           </View>
           {phase !== 'done' && (
-            <TouchableOpacity style={styles.stopBtn} onPress={handleStop}>
-              <Text style={styles.stopText}>✕ Stop</Text>
-            </TouchableOpacity>
+            <View style={{ flexDirection: 'row', gap: 8 }}>
+              <TouchableOpacity style={styles.regenBtn} onPress={handleRegenerate}>
+                <Text style={styles.regenText}>↻ Generate QR Again</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.stopBtn} onPress={handleStop}>
+                <Text style={styles.stopText}>✕ Stop</Text>
+              </TouchableOpacity>
+            </View>
           )}
         </View>
       </View>
@@ -411,6 +433,8 @@ const styles = StyleSheet.create({
 
   stopBtn:  { paddingVertical: 8, paddingHorizontal: 18, borderRadius: 10, borderWidth: 1.5, borderColor: 'rgba(239,68,68,0.3)', backgroundColor: 'rgba(239,68,68,0.06)' },
   stopText: { fontSize: 12, fontWeight: '700', color: '#b91c1c' },
+  regenBtn:  { paddingVertical: 8, paddingHorizontal: 18, borderRadius: 10, borderWidth: 1.5, borderColor: 'rgba(26,42,108,0.2)', backgroundColor: 'rgba(26,42,108,0.05)' },
+  regenText: { fontSize: 12, fontWeight: '700', color: NAVY },
 
   // ── Error / Starting ──
   startingText: { fontSize: 15, color: MUTED, fontWeight: '600', marginTop: 12 },

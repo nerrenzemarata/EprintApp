@@ -1,24 +1,24 @@
 -- Merging decision tree log ---
 manifest
-ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-storage\android\src\main\AndroidManifest.xml:2:1-5:12
-INJECTED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-storage\android\src\main\AndroidManifest.xml:2:1-5:12
+ADDED from C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\usb-storage\android\src\main\AndroidManifest.xml:2:1-5:12
+INJECTED from C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\usb-storage\android\src\main\AndroidManifest.xml:2:1-5:12
 	package
-		INJECTED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-storage\android\src\main\AndroidManifest.xml
+		INJECTED from C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\usb-storage\android\src\main\AndroidManifest.xml
 	xmlns:android
-		ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-storage\android\src\main\AndroidManifest.xml:2:11-69
+		ADDED from C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\usb-storage\android\src\main\AndroidManifest.xml:2:11-69
 uses-permission#android.permission.READ_EXTERNAL_STORAGE
-ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-storage\android\src\main\AndroidManifest.xml:3:3-78
+ADDED from C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\usb-storage\android\src\main\AndroidManifest.xml:3:3-78
 	android:name
-		ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-storage\android\src\main\AndroidManifest.xml:3:20-75
+		ADDED from C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\usb-storage\android\src\main\AndroidManifest.xml:3:20-75
 uses-permission#android.permission.MANAGE_EXTERNAL_STORAGE
-ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-storage\android\src\main\AndroidManifest.xml:4:3-80
+ADDED from C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\usb-storage\android\src\main\AndroidManifest.xml:4:3-80
 	android:name
-		ADDED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-storage\android\src\main\AndroidManifest.xml:4:20-77
+		ADDED from C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\usb-storage\android\src\main\AndroidManifest.xml:4:20-77
 uses-sdk
-INJECTED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-storage\android\src\main\AndroidManifest.xml reason: use-sdk injection requested
-INJECTED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-storage\android\src\main\AndroidManifest.xml
-INJECTED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-storage\android\src\main\AndroidManifest.xml
+INJECTED from C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\usb-storage\android\src\main\AndroidManifest.xml reason: use-sdk injection requested
+INJECTED from C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\usb-storage\android\src\main\AndroidManifest.xml
+INJECTED from C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\usb-storage\android\src\main\AndroidManifest.xml
 	android:targetSdkVersion
-		INJECTED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-storage\android\src\main\AndroidManifest.xml
+		INJECTED from C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\usb-storage\android\src\main\AndroidManifest.xml
 	android:minSdkVersion
-		INJECTED from C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-storage\android\src\main\AndroidManifest.xml
+		INJECTED from C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\usb-storage\android\src\main\AndroidManifest.xml

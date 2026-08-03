@@ -5,10 +5,10 @@
 5    <uses-sdk android:minSdkVersion="21" />
 6
 7    <uses-feature
-7-->C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-scanner\android\src\main\AndroidManifest.xml:5:3-85
+7-->C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\usb-scanner\android\src\main\AndroidManifest.xml:5:3-85
 8        android:name="android.hardware.usb.host"
-8-->C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-scanner\android\src\main\AndroidManifest.xml:5:17-57
+8-->C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\usb-scanner\android\src\main\AndroidManifest.xml:5:17-57
 9        android:required="false" />
-9-->C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\usb-scanner\android\src\main\AndroidManifest.xml:5:58-82
+9-->C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\usb-scanner\android\src\main\AndroidManifest.xml:5:58-82
 10
 11</manifest>

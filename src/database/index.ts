@@ -3,10 +3,36 @@ import * as FileSystem from 'expo-file-system/legacy';
 import { Transaction, Voucher, Pricing, Template, Subscription } from '../types';
 import { syncTransaction, syncSubscription, syncVoucher, syncHeartbeat, fetchRemotePricing } from '../services/supabaseSync';
 
+// Fast Refresh during development re-runs App.tsx's init effect (a fresh JS
+// module instance resets `db` to null) without ever closing the *previous*
+// native SQLite connection — repeatedly reopening the same file this way is
+// what corrupted the database earlier in development. Caching the real
+// connection (and the in-flight open) on `global`, which survives Fast
+// Refresh, means only the very first load ever actually opens the file.
+declare global {
+  // eslint-disable-next-line no-var
+  var __eprintDb: SQLite.SQLiteDatabase | undefined;
+  // eslint-disable-next-line no-var
+  var __eprintDbInitPromise: Promise<void> | undefined;
+}
+
 let db: SQLite.SQLiteDatabase | null = null;
 
 export const initDatabase = async () => {
+  if (globalThis.__eprintDb) {
+    db = globalThis.__eprintDb;
+    return;
+  }
+  if (!globalThis.__eprintDbInitPromise) {
+    globalThis.__eprintDbInitPromise = _initDatabaseOnce();
+  }
+  await globalThis.__eprintDbInitPromise;
+  db = globalThis.__eprintDb!;
+};
+
+const _initDatabaseOnce = async () => {
   db = await SQLite.openDatabaseAsync('eprint.db');
+  globalThis.__eprintDb = db;
 
   await db.execAsync(`
     CREATE TABLE IF NOT EXISTS transactions (
@@ -437,6 +463,24 @@ export const validateAdmin = async (username: string, password: string): Promise
   if (!db) return false;
   const user = await db.getFirstAsync<{ id: number }>('SELECT id FROM admin_users WHERE username = ? AND password = ?', [username, password]);
   return !!user;
+};
+
+/** This app only has a single admin account — used to prefill the Change Password form. */
+export const getAdminUsername = async (): Promise<string> => {
+  if (!db) return '';
+  const row = await db.getFirstAsync<{ username: string }>('SELECT username FROM admin_users LIMIT 1');
+  return row?.username ?? '';
+};
+
+export const updateAdminPassword = async (
+  username: string, currentPassword: string, newPassword: string
+): Promise<{ ok: boolean; message?: string }> => {
+  if (!db) return { ok: false, message: 'Database not initialized.' };
+  const valid = await validateAdmin(username, currentPassword);
+  if (!valid) return { ok: false, message: 'Current password is incorrect.' };
+  if (!newPassword || newPassword.length < 4) return { ok: false, message: 'New password must be at least 4 characters.' };
+  await db.runAsync('UPDATE admin_users SET password = ? WHERE username = ?', [newPassword, username]);
+  return { ok: true };
 };
 
 export const getTotalRevenue = async (): Promise<number> => {

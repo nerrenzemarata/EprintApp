@@ -28,6 +28,15 @@ export interface HotspotInfo {
   ip: string;
 }
 
+export interface AdminRequestEvent {
+  requestId: string;
+  method: string;
+  path: string;
+  query: string;
+  body: string;
+  auth: string;
+}
+
 export const FileServer = {
   /**
    * Start HTTP server on given port with a session token.
@@ -57,6 +66,11 @@ export const FileServer = {
   /** Returns the tablet's current IP (hotspot gateway or WiFi client). */
   getLocalIp(): Promise<string> {
     return FileServerNative.getLocalIp();
+  },
+
+  /** Sends an SMS via the tablet's own SIM. Requires SEND_SMS permission to already be granted. */
+  sendSms(phoneNumber: string, message: string): Promise<boolean> {
+    return FileServerNative.sendSms(phoneNumber, message);
   },
 
   onFileReceived(cb: (file: FsFile) => void) {
@@ -94,5 +108,26 @@ export const FileServer = {
 
   stopCameraServer(): Promise<boolean> {
     return FileServerNative.stopCameraServer();
+  },
+
+  /**
+   * Start the remote-admin HTTP server on `port`. Each incoming request is
+   * forwarded to JS via onAdminRequest — the listener must call respondAdmin()
+   * with the computed response, or the request times out after 15s.
+   */
+  startAdminServer(port: number): Promise<boolean> {
+    return FileServerNative.startAdminServer(port);
+  },
+
+  stopAdminServer(): Promise<boolean> {
+    return FileServerNative.stopAdminServer();
+  },
+
+  respondAdmin(requestId: string, status: number, contentType: string, body: string): Promise<boolean> {
+    return FileServerNative.respondAdmin(requestId, status, contentType, body);
+  },
+
+  onAdminRequest(cb: (e: AdminRequestEvent) => void) {
+    return emitter.addListener('onAdminRequest', cb);
   },
 };

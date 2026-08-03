@@ -5,29 +5,29 @@
 5    <uses-sdk android:minSdkVersion="21" />
 6
 7    <application>
-7-->C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\kiosk\android\src\main\AndroidManifest.xml:4:3-17:17
+7-->C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\kiosk\android\src\main\AndroidManifest.xml:4:3-17:17
 8        <receiver
-8-->C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\kiosk\android\src\main\AndroidManifest.xml:5:5-16:16
+8-->C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\kiosk\android\src\main\AndroidManifest.xml:5:5-16:16
 9            android:name="expo.modules.kiosk.DeviceAdminReceiver"
-9-->C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\kiosk\android\src\main\AndroidManifest.xml:6:7-42
+9-->C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\kiosk\android\src\main\AndroidManifest.xml:6:7-42
 10            android:exported="true"
-10-->C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\kiosk\android\src\main\AndroidManifest.xml:9:7-30
+10-->C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\kiosk\android\src\main\AndroidManifest.xml:9:7-30
 11            android:label="EPrint Device Admin"
-11-->C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\kiosk\android\src\main\AndroidManifest.xml:7:7-42
+11-->C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\kiosk\android\src\main\AndroidManifest.xml:7:7-42
 12            android:permission="android.permission.BIND_DEVICE_ADMIN" >
-12-->C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\kiosk\android\src\main\AndroidManifest.xml:8:7-64
+12-->C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\kiosk\android\src\main\AndroidManifest.xml:8:7-64
 13            <meta-data
-13-->C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\kiosk\android\src\main\AndroidManifest.xml:10:7-12:48
+13-->C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\kiosk\android\src\main\AndroidManifest.xml:10:7-12:48
 14                android:name="android.app.device_admin"
-14-->C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\kiosk\android\src\main\AndroidManifest.xml:11:9-48
+14-->C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\kiosk\android\src\main\AndroidManifest.xml:11:9-48
 15                android:resource="@xml/device_admin" />
-15-->C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\kiosk\android\src\main\AndroidManifest.xml:12:9-45
+15-->C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\kiosk\android\src\main\AndroidManifest.xml:12:9-45
 16
 17            <intent-filter>
-17-->C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\kiosk\android\src\main\AndroidManifest.xml:13:7-15:23
+17-->C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\kiosk\android\src\main\AndroidManifest.xml:13:7-15:23
 18                <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
-18-->C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\kiosk\android\src\main\AndroidManifest.xml:14:9-74
-18-->C:\Users\Admin\Desktop\New folder\marataprint\EPrint\modules\kiosk\android\src\main\AndroidManifest.xml:14:17-71
+18-->C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\kiosk\android\src\main\AndroidManifest.xml:14:9-74
+18-->C:\Users\User\OneDrive\Desktop\NYM\EprintApp\modules\kiosk\android\src\main\AndroidManifest.xml:14:17-71
 19            </intent-filter>
 20        </receiver>
 21    </application>

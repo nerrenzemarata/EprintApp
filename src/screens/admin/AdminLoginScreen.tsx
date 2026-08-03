@@ -1,12 +1,14 @@
 import React, { useState } from 'react';
 import {
   View, Text, TextInput, TouchableOpacity, StyleSheet,
-  SafeAreaView, ActivityIndicator,
+  SafeAreaView, ActivityIndicator, KeyboardAvoidingView, ScrollView, Platform,
 } from 'react-native';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RootStackParamList } from '../../types';
 import { validateAdmin } from '../../database';
 import { T, shadow, common } from '../../theme';
+import { Kiosk } from 'kiosk';
+import HexBackground from '../../components/HexBackground';
 
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'AdminLogin'>;
@@ -17,6 +19,8 @@ export default function AdminLoginScreen({ navigation }: Props) {
   const [password, setPassword] = useState('');
   const [loading, setLoading]   = useState(false);
   const [error, setError]       = useState('');
+  const [userFocused, setUserFocused] = useState(false);
+  const [passFocused, setPassFocused] = useState(false);
 
   const handleLogin = async () => {
     if (!username || !password) { setError('Enter username and password.'); return; }
@@ -25,12 +29,13 @@ export default function AdminLoginScreen({ navigation }: Props) {
     try {
       const valid = await validateAdmin(username, password);
       if (valid) {
+        try { await Kiosk.stopLockTask(); } catch (_) {}
         navigation.replace('AdminDashboard');
       } else {
         setError('Invalid username or password.');
       }
-    } catch {
-      setError('Login failed. Please try again.');
+    } catch (err: any) {
+      setError(`Login failed: ${err?.message ?? 'Unknown error'}`);
     } finally {
       setLoading(false);
     }
@@ -38,11 +43,24 @@ export default function AdminLoginScreen({ navigation }: Props) {
 
   return (
     <SafeAreaView style={styles.screen}>
+      <HexBackground />
+
       <TouchableOpacity style={common.backBtn} onPress={() => navigation.goBack()}>
         <Text style={common.backBtnText}>← Back</Text>
       </TouchableOpacity>
 
-      <View style={styles.center}>
+      {/* Edge-to-edge mode (see MainActivity.kt) stops Android's own
+          adjustResize from reliably pushing content clear of the keyboard,
+          so it has to be handled here instead. */}
+      <KeyboardAvoidingView
+        style={{ flex: 1 }}
+        behavior={Platform.OS === 'android' ? 'height' : 'padding'}
+      >
+      <ScrollView
+        contentContainerStyle={styles.center}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+      >
         {/* Logo mark */}
         <View style={styles.logoRow}>
           <Text style={styles.logoE}>E</Text>
@@ -52,17 +70,25 @@ export default function AdminLoginScreen({ navigation }: Props) {
 
         {/* Card */}
         <View style={styles.card}>
-          <View style={styles.iconWrap}>
-            <Text style={styles.icon}>🔐</Text>
+          {/* Gold glow accent — matches the rest of the app's card styling */}
+          <View style={styles.glowAccent} pointerEvents="none" />
+
+          <View style={styles.iconRing}>
+            <View style={styles.iconWrap}>
+              <Text style={styles.icon}>🔐</Text>
+            </View>
           </View>
           <Text style={styles.cardTitle}>Admin Access</Text>
+          <Text style={styles.cardSub}></Text>
 
           <View style={styles.fieldWrap}>
             <Text style={styles.fieldLabel}>USERNAME</Text>
             <TextInput
-              style={styles.input}
+              style={[styles.input, userFocused && styles.inputFocused]}
               value={username}
               onChangeText={t => { setUsername(t); setError(''); }}
+              onFocus={() => setUserFocused(true)}
+              onBlur={() => setUserFocused(false)}
               placeholder="admin"
               placeholderTextColor={T.muted}
               autoCapitalize="none"
@@ -73,9 +99,11 @@ export default function AdminLoginScreen({ navigation }: Props) {
           <View style={styles.fieldWrap}>
             <Text style={styles.fieldLabel}>PASSWORD</Text>
             <TextInput
-              style={styles.input}
+              style={[styles.input, passFocused && styles.inputFocused]}
               value={password}
               onChangeText={t => { setPassword(t); setError(''); }}
+              onFocus={() => setPassFocused(true)}
+              onBlur={() => setPassFocused(false)}
               placeholder="••••••••"
               placeholderTextColor={T.muted}
               secureTextEntry
@@ -83,7 +111,11 @@ export default function AdminLoginScreen({ navigation }: Props) {
             />
           </View>
 
-          {error ? <Text style={styles.errorText}>{error}</Text> : null}
+          {error ? (
+            <View style={styles.errorBox}>
+              <Text style={styles.errorText}>⚠️  {error}</Text>
+            </View>
+          ) : null}
 
           <TouchableOpacity
             style={[styles.loginBtn, loading && { opacity: 0.7 }]}
@@ -93,13 +125,12 @@ export default function AdminLoginScreen({ navigation }: Props) {
           >
             {loading
               ? <ActivityIndicator color="#fff" />
-              : <Text style={styles.loginBtnText}>Login</Text>
+              : <Text style={styles.loginBtnText}>Login →</Text>
             }
           </TouchableOpacity>
-
-          <Text style={styles.hint}>Default: admin / admin123</Text>
         </View>
-      </View>
+      </ScrollView>
+      </KeyboardAvoidingView>
     </SafeAreaView>
   );
 }
@@ -107,10 +138,11 @@ export default function AdminLoginScreen({ navigation }: Props) {
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: T.bg },
   center: {
-    flex: 1,
+    flexGrow: 1,
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 40,
+    paddingVertical: 20,
     gap: 6,
   },
 
@@ -127,17 +159,39 @@ const styles = StyleSheet.create({
     padding: 32,
     alignItems: 'center',
     gap: 16,
+    overflow: 'hidden',
     ...shadow,
   },
 
+  // Radial-glow accent in the top-left corner, matching the card style used
+  // elsewhere in the app (e.g. PrintingScreen).
+  glowAccent: {
+    position: 'absolute',
+    top: -60,
+    left: -60,
+    width: 220,
+    height: 220,
+    borderRadius: 110,
+    backgroundColor: 'rgba(240,180,41,0.14)',
+  },
+
+  iconRing: {
+    width: 88, height: 88, borderRadius: 26,
+    borderWidth: 2, borderColor: 'rgba(240,180,41,0.35)',
+    alignItems: 'center', justifyContent: 'center',
+    marginBottom: 2,
+  },
   iconWrap: {
     width: 72, height: 72, borderRadius: 20,
     backgroundColor: T.bg,
     alignItems: 'center', justifyContent: 'center',
-    marginBottom: 4,
   },
   icon:      { fontSize: 36 },
-  cardTitle: { fontSize: 20, fontWeight: '800', color: T.navy, marginBottom: 4 },
+  cardTitle: { fontSize: 20, fontWeight: '800', color: T.navy },
+  cardSub:   {
+    fontSize: 12, color: T.muted, fontWeight: '600',
+    textAlign: 'center', marginTop: -10, marginBottom: 4, lineHeight: 17,
+  },
 
   fieldWrap: { width: '100%', gap: 6 },
   fieldLabel: {
@@ -156,7 +210,20 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     color: T.navy,
   },
+  inputFocused: {
+    borderColor: T.navy,
+    backgroundColor: '#fff',
+  },
 
+  errorBox: {
+    width: '100%',
+    backgroundColor: 'rgba(239,68,68,0.08)',
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: 'rgba(239,68,68,0.25)',
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+  },
   errorText: {
     fontSize: 13, color: T.danger, fontWeight: '600', textAlign: 'center',
   },
@@ -168,8 +235,9 @@ const styles = StyleSheet.create({
     paddingVertical: 16,
     alignItems: 'center',
     marginTop: 4,
+    ...shadow,
   },
-  loginBtnText: { color: '#fff', fontSize: 16, fontWeight: '800' },
+  loginBtnText: { color: '#fff', fontSize: 16, fontWeight: '800', letterSpacing: 0.3 },
 
   hint: { fontSize: 12, color: T.muted, fontWeight: '600' },
 });

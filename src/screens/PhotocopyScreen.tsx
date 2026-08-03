@@ -9,6 +9,7 @@ import { UsbScanner } from '../../modules/usb-scanner';
 import { T, shadow, common } from '../theme';
 import HexBackground from '../components/HexBackground';
 import StepBar from '../components/StepBar';
+import { getPrinterConfig } from '../services/printerConfig';
 
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'Photocopy'>;
@@ -16,7 +17,6 @@ type Props = {
   updateAppState: (updates: Partial<AppState>) => void;
 };
 
-const SCANNER_IP = '192.168.0.103';
 type ScanState = 'idle' | 'scanning' | 'done' | 'error';
 
 const HOW_STEPS = [
@@ -46,6 +46,13 @@ export default function PhotocopyScreen({ navigation, appState, updateAppState }
     setScanState('scanning');
     setProgress(0);
     try {
+      const printerConfig = await getPrinterConfig();
+      if (!printerConfig) {
+        setScanState('error');
+        Alert.alert('No Scanner Configured', 'Ask an admin to set up the printer/scanner in Admin → Printer.');
+        return;
+      }
+
       setStage('Connecting to scanner...');
       setProgress(10);
 
@@ -57,7 +64,7 @@ export default function PhotocopyScreen({ navigation, appState, updateAppState }
       }, 1500);
 
       setStage('Scanning document...');
-      const filePath = await UsbScanner.scanViaNetwork(SCANNER_IP, 'color');
+      const filePath = await UsbScanner.scanViaNetwork(printerConfig.host, 'color');
 
       clearInterval(progressTimer);
       setStage('Scan complete!');

@@ -1,7 +1,7 @@
 import React, { useEffect, useState, useRef } from 'react';
 import {
   View, Text, StyleSheet, SafeAreaView,
-  TouchableOpacity, Animated, AppState,
+  TouchableOpacity, Animated,
 } from 'react-native';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RootStackParamList, AppState as TAppState } from '../types';
@@ -10,13 +10,15 @@ import * as FileSystem from 'expo-file-system';
 import { T, shadow } from '../theme';
 import HexBackground from '../components/HexBackground';
 import StepBar from '../components/StepBar';
+import { getPrinterConfig } from '../services/printerConfig';
+import { createVoucher, setSetting } from '../database';
+import { alertPrinterJam, alertOutOfPaper } from '../services/smsAlerts';
 
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'Printing'>;
   appState: TAppState;
 };
 
-const PRINTER_IP = '192.168.0.103';
 const NAVY = '#1a2a6c';
 const GOLD = '#f0b429';
 
@@ -28,16 +30,17 @@ const STAGES = [
 ];
 
 export default function PrintingScreen({ navigation, appState }: Props) {
-  const [phase, setPhase]     = useState<'checking' | 'setup' | 'printing' | 'done' | 'error'>('checking');
+  const [phase, setPhase]     = useState<'checking' | 'printing' | 'done' | 'error' | 'jam'>('checking');
   const [errorMsg, setErrorMsg] = useState('');
   const [displayPct, setDisplayPct] = useState(0);
+  const [refundVoucher, setRefundVoucher] = useState('');
+  const [problemType, setProblemType] = useState<'jam' | 'paper'>('jam');
 
   const progressAnim = useRef(new Animated.Value(0)).current;
   const bounceAnim   = useRef(new Animated.Value(0)).current;
   const dot1Anim     = useRef(new Animated.Value(0)).current;
   const dot2Anim     = useRef(new Animated.Value(0)).current;
   const dot3Anim     = useRef(new Animated.Value(0)).current;
-  const appStateRef  = useRef(AppState.currentState);
 
   const file = appState.selectedFiles[0];
 
@@ -96,90 +99,122 @@ export default function PrintingScreen({ navigation, appState }: Props) {
     });
   }, [phase]);
 
-  // Re-check when user returns from Accessibility Settings
-  useEffect(() => {
-    const sub = AppState.addEventListener('change', async (nextState) => {
-      if (appStateRef.current === 'background' && nextState === 'active' && phase === 'setup') {
-        checkAndPrint();
-      }
-      appStateRef.current = nextState;
-    });
-    return () => sub.remove();
-  }, [phase]);
-
-  useEffect(() => { checkAndPrint(); }, []);
-
-  const checkAndPrint = async () => {
-    setPhase('checking');
-    try {
-      const enabled = await UsbPrinter.isAutoClickEnabled();
-      if (!enabled) { setPhase('setup'); return; }
-      await doPrint();
-    } catch {
-      await doPrint();
-    }
-  };
+  useEffect(() => { doPrint(); }, []);
 
   const doPrint = async () => {
+    setPhase('checking');
     const files = appState.selectedFiles;
     if (files.length === 0) { navigation.goBack(); return; }
 
+    const printerConfig = await getPrinterConfig();
+    if (!printerConfig) {
+      setErrorMsg('No printer configured. Ask an admin to set one up in Admin → Printer.');
+      setPhase('error');
+      return;
+    }
+
     setPhase('printing');
+    let printError: any = null;
     try {
       const copies = appState.printOptions.copies;
       for (const f of files) {
         const mime = f.type.toLowerCase();
         if (mime !== 'application/pdf' && !mime.startsWith('image/')) continue;
-        await UsbPrinter.printViaNetwork(PRINTER_IP, f.uri, mime, {
+        await UsbPrinter.printDirect(
+          printerConfig.host,
+          f.uri,
+          mime,
+          appState.printOptions.selectedPages,
           copies,
-          pageIndices: appState.printOptions.selectedPages,
-          color:       appState.printOptions.color,
-          orientation: appState.printOptions.orientation,
-          fitToPage:   appState.printOptions.fitToPage ?? true,
-        });
-      }
-      await new Promise(r => setTimeout(r, 3000));
-      setPhase('done');
-
-      for (const f of files) {
-        if (f.uri.startsWith('file://')) {
-          try { await FileSystem.deleteAsync(f.uri, { idempotent: true }); } catch {}
-        }
+          printerConfig.port,
+          appState.printOptions.color,
+        );
       }
     } catch (err: any) {
-      setErrorMsg(err?.message ?? 'Unknown error');
+      printError = err;
+    }
+
+    // Always check printer status after attempting to print, even if the job
+    // reported success — some printers only surface a jam/empty-tray mid-feed,
+    // after already accepting the job. Also covers the "took too long" case:
+    // a printer stuck retrying because it's jammed or out of paper eventually
+    // exhausts printDirect's retry budget and throws, landing here too.
+    let jammed = false;
+    let outOfPaper = false;
+    try {
+      const status = await UsbPrinter.checkPrinterStatus(printerConfig.host, printerConfig.port);
+      const reasons = status.reasons.map(r => r.toLowerCase());
+      jammed = reasons.some(r => r.includes('jam'));
+      outOfPaper = reasons.some(r => r.includes('empty') || r.includes('media-needed'));
+    } catch (_) {
+      // Status check itself failed (e.g. printer unreachable) — fall through
+      // to the normal error/success handling below.
+    }
+
+    if (jammed || outOfPaper) {
+      // This must never silently fail into the 'done' (success) screen below —
+      // if the disable/refund itself breaks, the customer needs to know their
+      // money isn't automatically accounted for, not see a false success.
+      try {
+        await setSetting('system_enabled', '0');
+        const voucher = await createVoucher(appState.estimatedPrice);
+        setRefundVoucher(voucher.code);
+        setProblemType(jammed ? 'jam' : 'paper');
+        setPhase('jam');
+        if (jammed) alertPrinterJam(); else alertOutOfPaper();
+      } catch (e: any) {
+        setErrorMsg(
+          `A printer problem was detected (${jammed ? 'jam' : 'out of paper'}), but the refund could ` +
+          'not be processed automatically. Please see staff for your refund — do not leave without it.'
+        );
+        setPhase('error');
+      }
+      return;
+    }
+
+    if (printError) {
+      setErrorMsg(printError?.message ?? 'Unknown error');
       setPhase('error');
+      return;
+    }
+
+    await new Promise(r => setTimeout(r, 3000));
+    setPhase('done');
+
+    for (const f of files) {
+      if (f.uri.startsWith('file://')) {
+        try { await FileSystem.deleteAsync(f.uri, { idempotent: true }); } catch {}
+      }
     }
   };
 
   const stageLabel = STAGES.find(s => displayPct <= s.until)?.label ?? 'Finishing…';
 
-  // ── Setup screen ────────────────────────────────────────────────────
-  if (phase === 'setup') {
+  // ── Paper jam / out-of-paper screen ─────────────────────────────────────
+  if (phase === 'jam') {
+    const isJam = problemType === 'jam';
     return (
       <SafeAreaView style={styles.screen}>
         <HexBackground />
         <View style={styles.center}>
           <View style={styles.setupCard}>
-            <Text style={styles.setupIcon}>⚙️</Text>
-            <Text style={styles.setupTitle}>One-Time Setup Required</Text>
-            <Text style={styles.setupBody}>
-              To print without any dialogs, enable{' '}
-              <Text style={styles.bold}>EPrint Auto Print</Text>{' '}
-              in Android Accessibility Settings.{'\n\n'}
-              This only needs to be done once.
+            <Text style={{ fontSize: 56 }}>{isJam ? '🚧' : '📄'}</Text>
+            <Text style={styles.errorTitle}>{isJam ? 'Paper Jam Detected' : 'Printer Out of Paper'}</Text>
+            <Text style={styles.errorMsg}>
+              {isJam ? 'The printer has jammed.' : 'The printer has run out of paper.'} This kiosk has been temporarily disabled until it's fixed.
+              Please show this to staff:
             </Text>
-            <View style={styles.steps}>
-              <SetupStep n={1} text='Tap "Open Settings" below' />
-              <SetupStep n={2} text='Tap "Installed Services" or "Downloaded Apps"' />
-              <SetupStep n={3} text='Tap "EPrint Auto Print" → turn it ON' />
-              <SetupStep n={4} text='Come back to this app' />
+            <View style={styles.changeVoucher}>
+              <Text style={styles.changeTitle}>🎟️ Your Refund Voucher</Text>
+              <Text style={styles.changeCode}>{refundVoucher}</Text>
+              <Text style={styles.changeAmt}>₱{appState.estimatedPrice.toFixed(2)}</Text>
+              <Text style={styles.changeWarn}>⚠️ Save this code for your next print!</Text>
             </View>
-            <TouchableOpacity style={styles.setupBtn} onPress={() => UsbPrinter.openAutoClickSettings()}>
-              <Text style={styles.setupBtnText}>Open Accessibility Settings →</Text>
-            </TouchableOpacity>
-            <TouchableOpacity style={styles.skipBtn} onPress={doPrint}>
-              <Text style={styles.skipBtnText}>Skip — I'll tap Print manually</Text>
+            <Text style={styles.jamEmailHint}>
+              or you can email on this address Eprint.Support@gmail.com
+            </Text>
+            <TouchableOpacity style={styles.setupBtn} onPress={() => navigation.reset({ index: 0, routes: [{ name: 'Home' }] })}>
+              <Text style={styles.setupBtnText}>Done</Text>
             </TouchableOpacity>
           </View>
         </View>
@@ -198,7 +233,7 @@ export default function PrintingScreen({ navigation, appState }: Props) {
             <Text style={{ fontSize: 56 }}>❌</Text>
             <Text style={styles.errorTitle}>Print Failed</Text>
             <Text style={styles.errorMsg}>{errorMsg}</Text>
-            <TouchableOpacity style={styles.setupBtn} onPress={checkAndPrint}>
+            <TouchableOpacity style={styles.setupBtn} onPress={doPrint}>
               <Text style={styles.setupBtnText}>Try Again</Text>
             </TouchableOpacity>
             <TouchableOpacity style={styles.skipBtn} onPress={() => navigation.goBack()}>
@@ -276,7 +311,7 @@ export default function PrintingScreen({ navigation, appState }: Props) {
                   <Text style={{ fontSize: 16 }}>📄</Text>
                   <Text style={styles.prFname} numberOfLines={1}>{file.name}</Text>
                   <Text style={styles.prFileCount}>
-                    File 1 of {appState.selectedFiles.length}
+                    {appState.printOptions.copies} {appState.printOptions.copies === 1 ? 'Copy' : 'Copies'}
                   </Text>
                 </View>
               )}
@@ -292,17 +327,6 @@ export default function PrintingScreen({ navigation, appState }: Props) {
 
       <StepBar active={4} />
     </SafeAreaView>
-  );
-}
-
-function SetupStep({ n, text }: { n: number; text: string }) {
-  return (
-    <View style={styles.stepRow}>
-      <View style={styles.stepNum}>
-        <Text style={styles.stepNumText}>{n}</Text>
-      </View>
-      <Text style={styles.stepText}>{text}</Text>
-    </View>
   );
 }
 
@@ -401,20 +425,6 @@ const styles = StyleSheet.create({
     gap: 14,
     ...shadow,
   },
-  setupIcon:  { fontSize: 48 },
-  setupTitle: { fontSize: 20, fontWeight: '800', color: NAVY, textAlign: 'center' },
-  setupBody:  { fontSize: 13, color: '#6b7a99', textAlign: 'center', lineHeight: 20 },
-  bold:       { fontWeight: '800', color: NAVY },
-
-  steps:   { width: '100%', gap: 8 },
-  stepRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
-  stepNum: {
-    width: 26, height: 26, borderRadius: 13,
-    backgroundColor: NAVY, alignItems: 'center', justifyContent: 'center',
-  },
-  stepNumText: { color: '#fff', fontSize: 12, fontWeight: '800' },
-  stepText:    { fontSize: 13, color: NAVY, flex: 1, fontWeight: '500' },
-
   setupBtn:     { width: '100%', backgroundColor: NAVY, borderRadius: 14, paddingVertical: 14, alignItems: 'center' },
   setupBtnText: { color: '#fff', fontSize: 15, fontWeight: '800' },
   skipBtn:      { paddingVertical: 4 },
@@ -422,4 +432,21 @@ const styles = StyleSheet.create({
 
   errorTitle: { fontSize: 20, fontWeight: '800', color: '#dc2626', textAlign: 'center' },
   errorMsg:   { fontSize: 13, color: '#6b7a99', textAlign: 'center', lineHeight: 20 },
+  changeVoucher: {
+    backgroundColor: T.bg,
+    borderRadius: 10,
+    padding: 8,
+    alignItems: 'center',
+    width: '100%',
+    gap: 2,
+    borderWidth: 1.5,
+    borderColor: T.gold,
+  },
+  changeTitle: { fontSize: 20, fontWeight: '700', color: T.navy },
+  changeCode:  { fontSize: 40, fontWeight: '800', color: T.navy, letterSpacing: 1.5 },
+  changeAmt:   { fontSize: 20, fontWeight: '700', color: T.success },
+  changeWarn:  { fontSize: 15, color: T.danger, textAlign: 'center' },
+  jamEmailHint: {
+    fontSize: 12, color: '#6b7a99', textAlign: 'center', fontWeight: '600',
+  },
 });

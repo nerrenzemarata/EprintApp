@@ -10,6 +10,12 @@ export interface UsbPrinterInfo {
   message?: string;
 }
 
+export interface DiscoveredPrinter {
+  name: string;
+  host: string;
+  port: number;
+}
+
 export interface PrintOptions {
   copies?: number;
   dpi?: number;
@@ -24,6 +30,11 @@ export const UsbPrinter = {
 
   listAllDevices(): Promise<Array<{ name: string; vendorId: number; productId: number; deviceClass: number; interfaces: Array<{ class: number; subclass: number }> }>> {
     return UsbPrinterNative.listAllDevices();
+  },
+
+  /** Browses the local network via mDNS (_ipp._tcp) for IPP printers — same discovery Mopria/AirPrint use. */
+  discoverNetworkPrinters(timeoutMs: number = 4000): Promise<DiscoveredPrinter[]> {
+    return UsbPrinterNative.discoverNetworkPrinters(timeoutMs);
   },
 
   requestPermission(): Promise<boolean> {
@@ -83,10 +94,31 @@ export const UsbPrinter = {
   },
 
   /**
-   * Prints directly to the printer via IPP — no system dialog.
+   * Prints directly to the printer via IPP — no PrintManager, no system
+   * dialog, no Print Spooler. Negotiates document format with the printer
+   * first (prefers application/pdf, falls back to PWG raster).
    * @param pageIndices 0-based page indices to print. Empty array = all pages.
    */
-  printDirect(host: string, uri: string, mimeType: string, pageIndices: number[], copies: number): Promise<void> {
-    return UsbPrinterNative.printDirect(host, uri, mimeType, pageIndices, copies);
+  printDirect(host: string, uri: string, mimeType: string, pageIndices: number[], copies: number, port: number = 631, color: boolean = true): Promise<void> {
+    return UsbPrinterNative.printDirect(host, uri, mimeType, pageIndices, copies, port, color);
+  },
+
+  /** Sends a one-page test document via IPP to confirm the printer is reachable and prints. */
+  testPrint(host: string, port: number = 631): Promise<void> {
+    return UsbPrinterNative.testPrint(host, port);
+  },
+
+  /**
+   * Lightweight readiness check — a single Get-Printer-Attributes round trip.
+   * Never prints anything, so it's safe to call repeatedly (e.g. from an
+   * admin "auto-detect" toggle) without wasting paper/ink.
+   */
+  checkPrinterStatus(host: string, port: number = 631): Promise<{
+    reachable: boolean;
+    ready: boolean;
+    reasons: string[];
+    message: string;
+  }> {
+    return UsbPrinterNative.checkPrinterStatus(host, port);
   },
 };

@@ -12,8 +12,14 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
 import android.media.ImageReader
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.SystemClock
+import android.util.Log
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
@@ -31,9 +37,27 @@ import java.net.URLDecoder
 
 class FileServerModule : Module() {
 
+    private val WIFI_TAG = "EPrintWifi"
+    private val MAX_UPLOAD_BYTES = 100L * 1_048_576L // 100 MB — generous for a print job, protects against huge/accidental uploads
+
     @Volatile private var serverSocket: ServerSocket? = null
     @Volatile private var running = false
     @Volatile private var sessionToken = ""
+
+    // ── Admin HTTP server (remote dashboard, e.g. from admin's phone) ─────────
+    // The socket thread blocks on a per-request latch while JS (which owns all
+    // the actual pricing/voucher/transaction logic via src/database) computes
+    // the response and calls back respondAdmin() — avoids duplicating any of
+    // that logic natively.
+    private class PendingAdminRequest {
+        val latch = java.util.concurrent.CountDownLatch(1)
+        var status = 500
+        var contentType = "text/plain"
+        var body = ""
+    }
+    @Volatile private var adminServerSocket: ServerSocket? = null
+    @Volatile private var adminRunning = false
+    private val pendingAdminRequests = java.util.concurrent.ConcurrentHashMap<String, PendingAdminRequest>()
 
     private var hotspotReservation: WifiManager.LocalOnlyHotspotReservation? = null
 
@@ -62,7 +86,7 @@ class FileServerModule : Module() {
 
     override fun definition() = ModuleDefinition {
         Name("FileServer")
-        Events("onFileReceived", "onProgress", "onError", "onRemotePrint")
+        Events("onFileReceived", "onProgress", "onError", "onRemotePrint", "onAdminRequest")
 
         // ── Start HTTP server with session token ──────────────────────────
         AsyncFunction("start") { port: Int, token: String, promise: Promise ->
@@ -97,6 +121,77 @@ class FileServerModule : Module() {
             try { serverSocket?.close() } catch (_: Exception) {}
             serverSocket = null
             sessionToken = ""
+            promise.resolve(true)
+        }
+
+        // ── Start Admin HTTP server (remote dashboard) ─────────────────────────
+        AsyncFunction("startAdminServer") { port: Int, promise: Promise ->
+            Thread {
+                var started = false
+                try {
+                    adminRunning = false
+                    try { adminServerSocket?.close() } catch (_: Exception) {}
+
+                    // Plain ServerSocket(port) doesn't set SO_REUSEADDR, so a rapid
+                    // stop/start of the same port (every JS reload during dev calls
+                    // this again) can transiently fail with EADDRINUSE while the OS
+                    // still holds the previous binding — reusing the address, plus a
+                    // short retry as a safety net, fixes it.
+                    var lastBindError: Exception? = null
+                    for (attempt in 1..10) {
+                        var socket: ServerSocket? = null
+                        try {
+                            socket = ServerSocket()
+                            socket.reuseAddress = true
+                            socket.bind(java.net.InetSocketAddress(port))
+                            adminServerSocket = socket
+                            lastBindError = null
+                            break
+                        } catch (e: Exception) {
+                            try { socket?.close() } catch (_: Exception) {}
+                            lastBindError = e
+                            Thread.sleep(200)
+                        }
+                    }
+                    if (lastBindError != null) throw lastBindError
+
+                    adminRunning = true
+                    started = true
+                    Log.d(WIFI_TAG, "AdminServer: bound to port $port")
+                    promise.resolve(true)
+
+                    while (adminRunning) {
+                        val socket = try { adminServerSocket?.accept() }
+                                     catch (_: Exception) { null } ?: continue
+                        Log.d(WIFI_TAG, "AdminServer: accepted connection from ${socket.inetAddress}")
+                        Thread { handleAdminRequest(socket) }.start()
+                    }
+                    Log.d(WIFI_TAG, "AdminServer: accept loop exited")
+                } catch (e: Exception) {
+                    Log.d(WIFI_TAG, "AdminServer: startAdminServer error: ${e.message}")
+                    if (!started) promise.reject("FS_ERR", e.message ?: "Failed to start admin server", e)
+                }
+            }.start()
+        }
+
+        AsyncFunction("stopAdminServer") { promise: Promise ->
+            adminRunning = false
+            try { adminServerSocket?.close() } catch (_: Exception) {}
+            adminServerSocket = null
+            pendingAdminRequests.clear()
+            promise.resolve(true)
+        }
+
+        // JS calls this once it has computed the response for a given onAdminRequest event.
+        AsyncFunction("respondAdmin") { requestId: String, status: Int, contentType: String, body: String, promise: Promise ->
+            val pending = pendingAdminRequests[requestId]
+            Log.d(WIFI_TAG, "AdminServer: respondAdmin($requestId, $status) pendingFound=${pending != null}")
+            if (pending != null) {
+                pending.status = status
+                pending.contentType = contentType
+                pending.body = body
+                pending.latch.countDown()
+            }
             promise.resolve(true)
         }
 
@@ -160,9 +255,76 @@ class FileServerModule : Module() {
         }
 
         // ── Stop local-only hotspot ───────────────────────────────────────
+        // Closing the reservation alone leaves WiFi reconnection to Android's
+        // passive auto-reconnect, which on some OEM WiFi stacks can take 30s+
+        // — too slow for the ESP32 cash acceptor to come back online. We nudge
+        // a reconnect in the background, but this must NEVER make the caller wait —
+        // an earlier version blocked this promise on onAvailable/a timeout, and
+        // if anything in that chain misbehaved on-device, the promise never
+        // settled, which hung the Back button on the QR screen indefinitely.
+        // The reconnect nudge below is fire-and-forget: stopHotspot() always
+        // resolves immediately, and the NetworkCallback just logs what happens
+        // in the background for diagnostics.
         AsyncFunction("stopHotspot") { promise: Promise ->
-            try { hotspotReservation?.close() } catch (_: Exception) {}
+            val t0 = SystemClock.elapsedRealtime()
+            fun elapsed() = SystemClock.elapsedRealtime() - t0
+
+            try { hotspotReservation?.close() } catch (e: Exception) { Log.w(WIFI_TAG, "reservation.close() threw", e) }
             hotspotReservation = null
+            Log.d(WIFI_TAG, "[+${elapsed()}ms] hotspot reservation closed")
+
+            val ctx = appContext.reactContext
+            val cm = ctx?.applicationContext?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val wm = ctx?.applicationContext?.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+
+            // NOTE: WifiManager.reconnect() is a documented no-op for non-privileged
+            // apps on Android 10+ — kept as a harmless best-effort nudge on older
+            // devices, but requestNetwork() below is the mechanism that actually
+            // works on modern Android.
+            @Suppress("DEPRECATION")
+            try {
+                val ok = wm?.reconnect()
+                Log.d(WIFI_TAG, "[+${elapsed()}ms] wm.reconnect() -> $ok")
+            } catch (e: Exception) {
+                Log.w(WIFI_TAG, "wm.reconnect() threw", e)
+            }
+
+            if (cm != null) {
+                try {
+                    // No NET_CAPABILITY_INTERNET requirement — this network is a
+                    // local kiosk LAN (printer/scanner/ESP32), which may fail or
+                    // delay Android's internet-validation probe indefinitely.
+                    val request = NetworkRequest.Builder()
+                        .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                        .build()
+
+                    val callback = object : ConnectivityManager.NetworkCallback() {
+                        override fun onAvailable(network: Network) {
+                            Log.d(WIFI_TAG, "[+${elapsed()}ms] onAvailable network=$network")
+                            try { cm.unregisterNetworkCallback(this) } catch (_: Exception) {}
+                        }
+                        override fun onLosing(network: Network, maxMsToLive: Int) {
+                            Log.d(WIFI_TAG, "[+${elapsed()}ms] onLosing network=$network in ${maxMsToLive}ms")
+                        }
+                        override fun onLost(network: Network) {
+                            Log.d(WIFI_TAG, "[+${elapsed()}ms] onLost network=$network")
+                        }
+                        // requestNetwork auto-unregisters the callback once this fires —
+                        // no separate cleanup needed.
+                        override fun onUnavailable() {
+                            Log.w(WIFI_TAG, "[+${elapsed()}ms] onUnavailable — system gave up satisfying the request")
+                        }
+                    }
+
+                    cm.requestNetwork(request, callback, 15000)
+                    Log.d(WIFI_TAG, "[+${elapsed()}ms] requestNetwork issued (background, not awaited)")
+                } catch (e: Exception) {
+                    Log.e(WIFI_TAG, "requestNetwork() threw", e)
+                }
+            } else {
+                Log.w(WIFI_TAG, "no ConnectivityManager — skipping reconnect nudge")
+            }
+
             promise.resolve(true)
         }
 
@@ -172,6 +334,18 @@ class FileServerModule : Module() {
         AsyncFunction("startCameraServer") { port: Int, promise: Promise ->
             val ctx = appContext.reactContext
             if (ctx == null) { promise.reject("CAM_ERR", "No context", null); return@AsyncFunction }
+            // The camera can fail at several independent points below (open,
+            // configure session, start repeating request, start HTTP server) —
+            // without this guard, a failure path that only logs and returns
+            // (rather than resolving/rejecting) left the JS caller's await
+            // hanging forever with no error ever surfaced.
+            val promiseSettled = java.util.concurrent.atomic.AtomicBoolean(false)
+            fun resolveOnce(value: Boolean) {
+                if (promiseSettled.compareAndSet(false, true)) promise.resolve(value)
+            }
+            fun rejectOnce(code: String, msg: String, e: Exception?) {
+                if (promiseSettled.compareAndSet(false, true)) promise.reject(code, msg, e)
+            }
             try {
                 camServerRunning = false
                 try { camServerSocket?.close() } catch (_: Exception) {}
@@ -195,6 +369,8 @@ class FileServerModule : Module() {
                     try { manager.getCameraCharacteristics(id); true } catch (_: Exception) { false }
                 } ?: throw Exception("No camera found on this device")
 
+                Log.d(WIFI_TAG, "Cam: selected cameraId=$cameraId")
+                var frameCount = 0
                 imageReader = ImageReader.newInstance(640, 480, ImageFormat.JPEG, 3)
                 imageReader!!.setOnImageAvailableListener({ reader ->
                     val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
@@ -202,6 +378,10 @@ class FileServerModule : Module() {
                         val buf = image.planes[0].buffer
                         val jpegBytes = ByteArray(buf.remaining()).also { buf.get(it) }
                         latestJpeg = jpegBytes
+                        frameCount++
+                        if (frameCount == 1 || frameCount % 60 == 0) {
+                            Log.d(WIFI_TAG, "Cam: frame #$frameCount, ${jpegBytes.size} bytes, viewers=${mjpegClients.size}")
+                        }
                         // Build MJPEG frame
                         val header = "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${jpegBytes.size}\r\n\r\n"
                         val frame = header.toByteArray(Charsets.US_ASCII) + jpegBytes + "\r\n".toByteArray()
@@ -212,13 +392,19 @@ class FileServerModule : Module() {
 
                 manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
                     override fun onOpened(cam: CameraDevice) {
+                        Log.d(WIFI_TAG, "Cam: onOpened")
                         cameraDevice = cam
                         val reader = imageReader
-                        if (reader == null) { cam.close(); cameraDevice = null; return }
+                        if (reader == null) {
+                            cam.close(); cameraDevice = null
+                            rejectOnce("CAM_ERR", "Camera closed before it could be configured", null)
+                            return
+                        }
                         val surface = reader.surface
                         try {
                             cam.createCaptureSession(listOf(surface), object : CameraCaptureSession.StateCallback() {
                                 override fun onConfigured(session: CameraCaptureSession) {
+                                    Log.d(WIFI_TAG, "Cam: onConfigured")
                                     // Camera may have been closed between onOpened and onConfigured
                                     if (imageReader == null || cameraDevice == null) {
                                         try { session.close() } catch (_: Exception) {}
@@ -234,8 +420,10 @@ class FileServerModule : Module() {
                                         }.build()
                                         // Repeating request = continuous live stream
                                         session.setRepeatingRequest(req, null, cameraHandler)
+                                        Log.d(WIFI_TAG, "Cam: setRepeatingRequest issued")
                                     } catch (e: Exception) {
-                                        // Camera closed before we could start — ignore
+                                        Log.w(WIFI_TAG, "Cam: setRepeatingRequest failed: ${e.javaClass.simpleName}: ${e.message}")
+                                        rejectOnce("CAM_ERR", e.message ?: "Failed to start camera capture", e)
                                         return
                                     }
 
@@ -271,30 +459,40 @@ class FileServerModule : Module() {
                                         try {
                                             camServerSocket = ServerSocket(port)
                                             camServerRunning = true
-                                            promise.resolve(true)
+                                            resolveOnce(true)
                                             while (camServerRunning) {
                                                 val sock = try { camServerSocket?.accept() }
                                                            catch (_: Exception) { null } ?: continue
                                                 Thread { handleCamRequest(sock) }.start()
                                             }
                                         } catch (e: Exception) {
-                                            if (camServerRunning) promise.reject("CAM_ERR", e.message ?: "Server error", e)
+                                            if (camServerRunning) rejectOnce("CAM_ERR", e.message ?: "Server error", e)
                                         }
                                     }.start()
                                 }
                                 override fun onConfigureFailed(s: CameraCaptureSession) {
-                                    promise.reject("CAM_ERR", "Camera session configure failed", null)
+                                    Log.w(WIFI_TAG, "Cam: onConfigureFailed")
+                                    rejectOnce("CAM_ERR", "Camera session configure failed", null)
                                 }
                             }, cameraHandler)
                         } catch (e: Exception) {
-                            // Camera already closed before createCaptureSession — ignore
+                            Log.w(WIFI_TAG, "Cam: createCaptureSession threw: ${e.javaClass.simpleName}: ${e.message}")
+                            rejectOnce("CAM_ERR", e.message ?: "Failed to configure camera session", e)
                         }
                     }
-                    override fun onDisconnected(cam: CameraDevice) { cam.close(); cameraDevice = null }
-                    override fun onError(cam: CameraDevice, err: Int) { cam.close(); cameraDevice = null }
+                    override fun onDisconnected(cam: CameraDevice) {
+                        Log.w(WIFI_TAG, "Cam: onDisconnected")
+                        cam.close(); cameraDevice = null
+                        rejectOnce("CAM_ERR", "Camera disconnected", null)
+                    }
+                    override fun onError(cam: CameraDevice, err: Int) {
+                        Log.w(WIFI_TAG, "Cam: onError code=$err")
+                        cam.close(); cameraDevice = null
+                        rejectOnce("CAM_ERR", "Camera error code $err", null)
+                    }
                 }, cameraHandler)
             } catch (e: Exception) {
-                promise.reject("CAM_ERR", e.message ?: "Failed to start camera server", e)
+                rejectOnce("CAM_ERR", e.message ?: "Failed to start camera server", e)
             }
         }
 
@@ -449,34 +647,73 @@ class FileServerModule : Module() {
                 promise.resolve("0.0.0.0")
             }
         }
+
+        // ── SMS alerts (ESP32/printer/jam/low-ink notifications) ────────────
+        AsyncFunction("sendSms") { phoneNumber: String, message: String, promise: Promise ->
+            try {
+                val ctx = appContext.reactContext ?: throw Exception("No context")
+                if (ctx.checkSelfPermission(android.Manifest.permission.SEND_SMS)
+                        != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                    promise.reject("SMS_ERR", "SEND_SMS permission not granted", null)
+                    return@AsyncFunction
+                }
+                val smsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    ctx.getSystemService(android.telephony.SmsManager::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    android.telephony.SmsManager.getDefault()
+                }
+                // Split automatically if the message is longer than one SMS segment (160 chars).
+                val parts = smsManager.divideMessage(message)
+                smsManager.sendMultipartTextMessage(phoneNumber, null, parts, null, null)
+                Log.d(WIFI_TAG, "SMS sent to $phoneNumber: $message")
+                promise.resolve(true)
+            } catch (e: Exception) {
+                Log.w(WIFI_TAG, "sendSms failed: ${e.javaClass.simpleName}: ${e.message}")
+                promise.reject("SMS_ERR", e.message ?: "Failed to send SMS", e)
+            }
+        }
     }
 
-    // ── Start hotspot with custom SSID via reflection (avoids compile-time API issues) ──
+    // ── Start hotspot with custom SSID via reflection ───────────────────────
+    // Compile-time proof this has to be reflection, not a direct call: with
+    // a direct SoftApConfiguration.Builder().setSsid(...) and the 3-arg
+    // wm.startLocalOnlyHotspot(config, executor, callback), Kotlin reports
+    // "Unresolved reference 'setSsid'" and resolves startLocalOnlyHotspot to
+    // only the legacy 2-arg overload — neither is in this project's
+    // compile-time SDK stub, even though SoftApConfiguration itself is
+    // (read via reservation.softApConfiguration below). Both exist at
+    // runtime on real devices, so reflection is required to reach them.
     private fun startHotspotWithConfig(
         wm: WifiManager, ssid: String, pass: String,
         callback: WifiManager.LocalOnlyHotspotCallback
     ) {
+        Log.d(WIFI_TAG, "startHotspotWithConfig: SDK=${Build.VERSION.SDK_INT} requestedSsid=$ssid")
         if (Build.VERSION.SDK_INT < 33) {
+            Log.d(WIFI_TAG, "SDK < 33 — custom SSID not supported, using system-generated name")
             wm.startLocalOnlyHotspot(callback, Handler(Looper.getMainLooper()))
             return
         }
         try {
-            // Build a SoftApConfiguration via reflection
             val builderCls = Class.forName("android.net.wifi.SoftApConfiguration\$Builder")
             val builder = builderCls.getDeclaredConstructor().newInstance()
             builderCls.getMethod("setSsid", String::class.java).invoke(builder, ssid)
             builderCls.getMethod("setPassphrase", String::class.java, Int::class.javaPrimitiveType)
-                .invoke(builder, pass, 2) // 2 = SECURITY_TYPE_WPA2_PSK
+                .invoke(builder, pass, 1) // 1 = SECURITY_TYPE_WPA2_PSK (0=OPEN, 1=WPA2_PSK, 2=WPA3_SAE_TRANSITION, ...)
             val config = builderCls.getMethod("build").invoke(builder)
 
-            // Call startLocalOnlyHotspot(SoftApConfiguration, Executor, Callback)
             val configCls   = Class.forName("android.net.wifi.SoftApConfiguration")
             val executorCls = java.util.concurrent.Executor::class.java
+            val mainExecutor = java.util.concurrent.Executor { command ->
+                Handler(Looper.getMainLooper()).post(command)
+            }
             wm.javaClass
                 .getMethod("startLocalOnlyHotspot", configCls, executorCls, WifiManager.LocalOnlyHotspotCallback::class.java)
-                .invoke(wm, config, null, callback)
-        } catch (_: Exception) {
-            // Fall back to system-generated SSID if reflection fails
+                .invoke(wm, config, mainExecutor, callback)
+            Log.d(WIFI_TAG, "Custom-SSID startLocalOnlyHotspot() call succeeded, waiting for onStarted callback")
+        } catch (e: Exception) {
+            val cause = (e as? java.lang.reflect.InvocationTargetException)?.targetException ?: e
+            Log.d(WIFI_TAG, "Custom-SSID hotspot failed, falling back to system SSID: ${cause.javaClass.simpleName}: ${cause.message}")
             wm.startLocalOnlyHotspot(callback, Handler(Looper.getMainLooper()))
         }
     }
@@ -574,6 +811,12 @@ class FileServerModule : Module() {
                         return
                     }
 
+                    if (contentLength > MAX_UPLOAD_BYTES) {
+                        writeResponse(out, 413, "application/json", emptyMap(),
+                            """{"ok":false,"message":"File is too large. Maximum size is ${MAX_UPLOAD_BYTES / 1_048_576}MB."}""".toByteArray(Charsets.UTF_8))
+                        return
+                    }
+
                     val outFile = File(ctx.cacheDir, rawName)
                     var received = 0L
                     val buf = ByteArray(16_384)
@@ -607,6 +850,88 @@ class FileServerModule : Module() {
             sendEvent("onError", mapOf("message" to (e.message ?: "Request error")))
         } finally {
             try { socket.shutdownOutput() } catch (_: Exception) {}
+            try { socket.close() } catch (_: Exception) {}
+        }
+    }
+
+    // ── Admin request handling ──────────────────────────────────────────────
+    // Fully generic: parses the request, hands it to JS via onAdminRequest, and
+    // blocks this thread until JS calls respondAdmin() with the computed
+    // response (or times out). All pricing/voucher/transaction logic stays in
+    // JS (src/database) — this is just a transport.
+    private fun handleAdminRequest(socket: java.net.Socket) {
+        var requestId: String? = null
+        try {
+            socket.soTimeout = 35_000
+            val inp = socket.inputStream
+            val out = BufferedOutputStream(socket.outputStream)
+
+            val requestLine = readLine(inp).trim()
+            if (requestLine.isEmpty()) return
+            val parts  = requestLine.split(" ")
+            val method = parts.getOrElse(0) { "GET" }.uppercase()
+            val rawPath = parts.getOrElse(1) { "/" }
+            val qIdx  = rawPath.indexOf('?')
+            val path  = if (qIdx >= 0) rawPath.substring(0, qIdx) else rawPath
+            val query = if (qIdx >= 0) rawPath.substring(qIdx + 1) else ""
+            Log.d(WIFI_TAG, "AdminServer: parsed $method $path")
+
+            val headers = mutableMapOf<String, String>()
+            while (true) {
+                val line = readLine(inp).trim()
+                if (line.isEmpty()) break
+                val idx = line.indexOf(':')
+                if (idx > 0) headers[line.substring(0, idx).trim().lowercase()] = line.substring(idx + 1).trim()
+            }
+
+            if (method == "OPTIONS") {
+                writeResponse(out, 204, "", emptyMap(), null)
+                return
+            }
+
+            val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
+            var bodyStr = ""
+            if (contentLength in 1..1_048_576) {
+                val data = ByteArray(contentLength)
+                var read = 0
+                while (read < contentLength) {
+                    val n = inp.read(data, read, contentLength - read)
+                    if (n <= 0) break
+                    read += n
+                }
+                bodyStr = String(data, 0, read, Charsets.UTF_8)
+            }
+            Log.d(WIFI_TAG, "AdminServer: body read (${bodyStr.length} chars)")
+
+            val id = java.util.UUID.randomUUID().toString()
+            requestId = id
+            val pending = PendingAdminRequest()
+            pendingAdminRequests[id] = pending
+
+            Log.d(WIFI_TAG, "AdminServer: emitting onAdminRequest id=$id")
+            sendEvent("onAdminRequest", mapOf(
+                "requestId" to id,
+                "method" to method,
+                "path" to path,
+                "query" to query,
+                "body" to bodyStr,
+                "auth" to (headers["authorization"] ?: ""),
+            ))
+
+            val noCache = mapOf("Cache-Control" to "no-store")
+            // 30s — long enough to cover the printer/ESP32 readiness check, whose
+            // printer connect-timeout alone can take up to 10s on an unreachable host.
+            val ok = pending.latch.await(30, java.util.concurrent.TimeUnit.SECONDS)
+            Log.d(WIFI_TAG, "AdminServer: latch result for $id -> answered=$ok status=${pending.status}")
+            if (!ok) {
+                writeResponse(out, 504, "application/json", noCache, """{"ok":false,"message":"Timed out"}""".toByteArray(Charsets.UTF_8))
+            } else {
+                writeResponse(out, pending.status, pending.contentType, noCache, pending.body.toByteArray(Charsets.UTF_8))
+            }
+        } catch (e: Exception) {
+            Log.d(WIFI_TAG, "AdminServer: handleAdminRequest exception: ${e.javaClass.simpleName}: ${e.message}")
+        } finally {
+            requestId?.let { pendingAdminRequests.remove(it) }
             try { socket.close() } catch (_: Exception) {}
         }
     }
@@ -657,7 +982,6 @@ input[type=file]{display:none}
   <div class="prog-wrap" id="pw"><div class="prog-fill" id="pf"></div></div>
   <div class="prog-label" id="pl"></div>
   <div class="msg" id="msg"></div>
-  <button class="btn" id="btn" onclick="send()" disabled>Send to Printer</button>
   <div class="formats">
     <span class="fmt">PDF</span><span class="fmt">JPG</span>
     <span class="fmt">PNG</span><span class="fmt">DOC</span><span class="fmt">DOCX</span>
@@ -665,19 +989,28 @@ input[type=file]{display:none}
 </div>
 <script>
 var TOKEN='$token';
+var MAX_BYTES=${MAX_UPLOAD_BYTES};
 var file=null;
 var drop=document.getElementById('drop');
 drop.addEventListener('dragover',function(e){e.preventDefault();drop.classList.add('over')});
 drop.addEventListener('dragleave',function(){drop.classList.remove('over')});
 drop.addEventListener('drop',function(e){e.preventDefault();drop.classList.remove('over');setFile(e.dataTransfer.files[0])});
 function pick(inp){if(inp.files[0])setFile(inp.files[0])}
-function setFile(f){file=f;document.getElementById('dname').textContent=f.name;document.getElementById('btn').disabled=false;document.getElementById('msg').textContent=''}
+function setFile(f){
+  var msg=document.getElementById('msg');
+  if(f.size>MAX_BYTES){
+    document.getElementById('dname').textContent=f.name;
+    msg.innerHTML='<span class="err">File is too large (max '+Math.round(MAX_BYTES/1048576)+'MB).</span>';
+    return;
+  }
+  file=f;document.getElementById('dname').textContent=f.name;msg.textContent='';send();
+}
 function fmt(b){return b>1048576?(b/1048576).toFixed(1)+' MB':(b/1024).toFixed(0)+' KB'}
 function send(){
   if(!file)return;
-  var btn=document.getElementById('btn'),pw=document.getElementById('pw'),
+  var drop=document.getElementById('drop'),pw=document.getElementById('pw'),
       pf=document.getElementById('pf'),pl=document.getElementById('pl'),msg=document.getElementById('msg');
-  btn.disabled=true;pw.style.display='block';msg.textContent='';
+  drop.onclick=null;pw.style.display='block';msg.textContent='';
   var xhr=new XMLHttpRequest();
   xhr.open('POST','/upload/'+encodeURIComponent(file.name)+'?t='+TOKEN);
   xhr.setRequestHeader('Content-Type','application/octet-stream');
@@ -687,9 +1020,9 @@ function send(){
   };
   xhr.onload=function(){
     if(xhr.status===200){pf.style.width='100%';pl.textContent='100%';msg.innerHTML='<span class="ok">✓ File sent! Check the kiosk screen.</span>';}
-    else{msg.innerHTML='<span class="err">Upload failed ('+xhr.status+'). Try again.</span>';btn.disabled=false;}
+    else{msg.innerHTML='<span class="err">Upload failed ('+xhr.status+'). Try again.</span>';drop.onclick=function(){document.getElementById('fi').click()};}
   };
-  xhr.onerror=function(){msg.innerHTML='<span class="err">Connection error. Make sure you\'re on the kiosk WiFi.</span>';btn.disabled=false;};
+  xhr.onerror=function(){msg.innerHTML='<span class="err">Connection error. Make sure you\'re on the kiosk WiFi.</span>';drop.onclick=function(){document.getElementById('fi').click()};};
   xhr.send(file);
 }
 </script>
@@ -720,7 +1053,7 @@ function send(){
         val sb = StringBuilder()
         sb.append("HTTP/1.1 $code $status\r\n")
         sb.append("Access-Control-Allow-Origin: *\r\n")
-        sb.append("Access-Control-Allow-Headers: Content-Type, X-Filename\r\n")
+        sb.append("Access-Control-Allow-Headers: Content-Type, X-Filename, Authorization\r\n")
         sb.append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
         sb.append("Connection: close\r\n")
         if (contentType.isNotEmpty()) sb.append("Content-Type: $contentType\r\n")
