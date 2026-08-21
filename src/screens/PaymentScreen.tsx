@@ -278,16 +278,11 @@ export default function PaymentScreen({ navigation, appState, updateAppState }: 
 
   // Auto-start printing the moment payment is fully received — no manual
   // "Start Printing" tap needed; the paid state just shows a status indicator.
-  // Exception: if change was given as a voucher, the customer needs real time
-  // to actually read/note the code before it disappears — hold this screen
-  // for at least 8s in that case. No change → proceed immediately as before.
+  // Printing must never wait on the customer reading their change voucher —
+  // that reminder is shown as an overlay on the Printing screen instead (see
+  // PrintingScreen.tsx), so the actual print job starts immediately either way.
   useEffect(() => {
-    if (!paymentComplete) return;
-    if (voucherCode && voucherAmount > 0) {
-      const t = setTimeout(handleStartPrinting, 8000);
-      return () => clearTimeout(t);
-    }
-    handleStartPrinting();
+    if (paymentComplete) handleStartPrinting();
   }, [paymentComplete]);
 
   const progressPct = totalAmount > 0

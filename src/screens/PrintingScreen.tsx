@@ -37,6 +37,19 @@ export default function PrintingScreen({ navigation, appState }: Props) {
   const [refundVoucher, setRefundVoucher] = useState('');
   const [problemType, setProblemType] = useState<'jam' | 'paper'>('jam');
 
+  // Change-voucher reminder — shown as a non-blocking overlay for at least 8s
+  // so the customer has real time to read/note the code, WITHOUT delaying the
+  // actual print job (which starts immediately via doPrint() below regardless
+  // of this). Previously this hold lived on PaymentScreen and gated printing
+  // itself — moved here so printing is never blocked by it.
+  const hasChangeVoucher = appState.voucherSource === 'change' && !!appState.voucherCode && (appState.voucherAmount ?? 0) > 0;
+  const [showVoucherReminder, setShowVoucherReminder] = useState(hasChangeVoucher);
+  useEffect(() => {
+    if (!hasChangeVoucher) return;
+    const t = setTimeout(() => setShowVoucherReminder(false), 8000);
+    return () => clearTimeout(t);
+  }, []);
+
   const progressAnim = useRef(new Animated.Value(0)).current;
   const bounceAnim   = useRef(new Animated.Value(0)).current;
   const dot1Anim     = useRef(new Animated.Value(0)).current;
@@ -339,6 +352,18 @@ export default function PrintingScreen({ navigation, appState }: Props) {
         </View>
       </View>
 
+      {/* Change-voucher reminder — overlays for 8s without pausing printing */}
+      {showVoucherReminder && (
+        <View style={styles.voucherOverlay} pointerEvents="none">
+          <View style={[styles.changeVoucher, { maxWidth: 480, ...shadow }]}>
+            <Text style={styles.changeTitle}>🎟️ Your Change Voucher</Text>
+            <Text style={styles.changeCode}>{appState.voucherCode}</Text>
+            <Text style={styles.changeAmt}>₱{(appState.voucherAmount ?? 0).toFixed(2)}</Text>
+            <Text style={styles.changeWarn}>⚠️ Save this code for your next print!</Text>
+          </View>
+        </View>
+      )}
+
       <StepBar active={4} />
     </SafeAreaView>
   );
@@ -446,6 +471,14 @@ const styles = StyleSheet.create({
 
   errorTitle: { fontSize: 20, fontWeight: '800', color: '#dc2626', textAlign: 'center' },
   errorMsg:   { fontSize: 13, color: '#6b7a99', textAlign: 'center', lineHeight: 20 },
+  voucherOverlay: {
+    position: 'absolute',
+    top: 0, left: 0, right: 0, bottom: 0,
+    backgroundColor: 'rgba(26,42,108,0.55)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 60,
+  },
   changeVoucher: {
     backgroundColor: T.bg,
     borderRadius: 10,
