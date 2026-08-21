@@ -1,2 +1,0 @@
-expo.modules.kiosk
-xml device_admin

@@ -30,6 +30,8 @@ export default function PrintOptionsScreen({ navigation, appState, updateAppStat
   const [selectedSet, setSelectedSet] = useState<Set<number>>(new Set());
   const [currentPage, setCurrentPage] = useState(1);
   const [pageUris, setPageUris]       = useState<(string | null)[]>([]);
+  const [previewError, setPreviewError]         = useState('');
+  const [previewRetryTick, setPreviewRetryTick] = useState(0);
   const [bwPrice, setBwPrice]         = useState(2);
   const [colorPrice, setColorPrice]   = useState(8);
   const [subCredits, setSubCredits]   = useState<{ remainingBw: number; remainingColor: number } | null>(null);
@@ -38,22 +40,35 @@ export default function PrintOptionsScreen({ navigation, appState, updateAppStat
   const hasPdf   = file?.type === 'application/pdf';
   const hasImage = file?.type?.startsWith('image/');
   const btReceiving = appState.btReceiving ?? false;
+  const btProgress  = appState.btProgress ?? 0;
+  // Progress % is only meaningful when the sender told us a total size up
+  // front (file.size > 0) — some system-notification-path transfers never
+  // report a size, in which case we fall back to an indeterminate bar
+  // instead of showing a fake/stuck 0%.
+  const btHasRealProgress = btReceiving && (file?.size ?? 0) > 0;
 
   const onViewableChanged = useRef(({ viewableItems }: any) => {
     if (viewableItems.length > 0) setCurrentPage((viewableItems[0].index ?? 0) + 1);
   }).current;
   const viewabilityConfig = useRef({ itemVisiblePercentThreshold: 40 }).current;
 
-  // Indeterminate animation for BT receiving overlay
+  // Indeterminate animation — only used when we have no real progress % to show
   const btAnim = useRef(new Animated.Value(0)).current;
   useEffect(() => {
-    if (!btReceiving) return;
+    if (!btReceiving || btHasRealProgress) return;
     const loop = Animated.loop(
       Animated.timing(btAnim, { toValue: 1, duration: 1400, useNativeDriver: false })
     );
     loop.start();
     return () => loop.stop();
-  }, [btReceiving]);
+  }, [btReceiving, btHasRealProgress]);
+
+  // Real progress animation, driven by BluetoothScreen's onFileProgress via appState.btProgress
+  const btProgressAnim = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    if (!btHasRealProgress) return;
+    Animated.timing(btProgressAnim, { toValue: btProgress, duration: 200, useNativeDriver: false }).start();
+  }, [btProgress, btHasRealProgress]);
 
   useEffect(() => {
     loadPricing();
@@ -68,6 +83,8 @@ export default function PrintOptionsScreen({ navigation, appState, updateAppStat
   useEffect(() => {
     if (btReceiving || !file?.uri) return;
     if (!hasPdf) return;
+    setPreviewError('');
+    setPageUris([]);
     UsbPrinter.getPageCount(file.uri)
       .then(n => {
         setTotalPages(n);
@@ -81,11 +98,26 @@ export default function PrintOptionsScreen({ navigation, appState, updateAppStat
               next[idx] = uri;
               return next;
             }))
-            .catch(() => {});
+            .catch((e: any) => {
+              // Only surface an error if EVERY page in the doc fails — a lone
+              // bad page just stays a small spinner, not worth blocking the rest.
+              setPageUris(prev => {
+                const next = [...prev];
+                next[idx] = 'error';
+                if (next.every(p => p === 'error')) {
+                  setPreviewError(e?.message ?? 'Could not render this file.');
+                }
+                return next;
+              });
+            });
         }
       })
-      .catch(() => setTotalPages(1));
-  }, [btReceiving, file?.uri]);
+      .catch((e: any) => {
+        setTotalPages(1);
+        setPageUris([]);
+        setPreviewError(e?.message ?? 'Could not open this file — it may not have finished transferring correctly.');
+      });
+  }, [btReceiving, file?.uri, previewRetryTick]);
 
   const loadPricing = async () => {
     setBwPrice(await getPricing('A4', 'bw'));
@@ -193,13 +225,26 @@ export default function PrintOptionsScreen({ navigation, appState, updateAppStat
                     </Text>
                   )}
                   <View style={styles.btTrack}>
-                    <Animated.View style={[styles.btBar, {
-                      width: '45%',
-                      position: 'absolute',
-                      left: btAnim.interpolate({ inputRange: [0, 1], outputRange: ['-45%', '100%'] }),
-                    }]} />
+                    {btHasRealProgress ? (
+                      <Animated.View style={[styles.btBar, {
+                        width: btProgressAnim.interpolate({ inputRange: [0, 1], outputRange: ['0%', '100%'] }),
+                      }]} />
+                    ) : (
+                      <Animated.View style={[styles.btBar, {
+                        width: '45%',
+                        position: 'absolute',
+                        left: btAnim.interpolate({ inputRange: [0, 1], outputRange: ['-45%', '100%'] }),
+                      }]} />
+                    )}
                   </View>
-                  <Text style={styles.btOverlaySub}>Preview will load once fully received.</Text>
+                  {btHasRealProgress ? (
+                    <Text style={styles.btOverlaySub}>
+                      {Math.round(btProgress * 100)}%
+                      {file?.size > 0 ? ` · ${(btProgress * file.size / 1024).toFixed(0)} / ${(file.size / 1024).toFixed(0)} KB` : ''}
+                    </Text>
+                  ) : (
+                    <Text style={styles.btOverlaySub}>Preview will load once fully received.</Text>
+                  )}
                 </View>
               ) : hasImage ? (
                 /* ── Image preview ─────────────────────────────────────────── */
@@ -238,7 +283,7 @@ export default function PrintOptionsScreen({ navigation, appState, updateAppStat
                       styles.pdfPage,
                       orientation === 'landscape' && styles.pdfPageLandscape,
                     ]}>
-                      {uri ? (
+                      {uri && uri !== 'error' ? (
                         <Image
                           source={{ uri }}
                           style={[
@@ -249,6 +294,11 @@ export default function PrintOptionsScreen({ navigation, appState, updateAppStat
                           ]}
                           resizeMode={fitToPage ? 'contain' : 'center'}
                         />
+                      ) : uri === 'error' ? (
+                        <View style={styles.pageLoadingBox}>
+                          <Text style={{ fontSize: 24 }}>⚠️</Text>
+                          <Text style={styles.pageLoadingText}>Page {index + 1} failed to load</Text>
+                        </View>
                       ) : (
                         <View style={styles.pageLoadingBox}>
                           <ActivityIndicator size="small" color={NAVY} />
@@ -260,9 +310,23 @@ export default function PrintOptionsScreen({ navigation, appState, updateAppStat
                 />
               ) : (
                 <View style={styles.previewPlaceholder}>
-                  <Text style={styles.previewIcon}>📄</Text>
+                  <Text style={styles.previewIcon}>{previewError ? '⚠️' : '📄'}</Text>
                   <Text style={styles.previewName} numberOfLines={2}>{file?.name}</Text>
-                  {file?.uri ? <ActivityIndicator size="small" color={NAVY} style={{ marginTop: 8 }} /> : null}
+                  {previewError ? (
+                    <>
+                      <Text style={[styles.btOverlaySub, { marginTop: 8, textAlign: 'center', paddingHorizontal: 16 }]}>
+                        {previewError}
+                      </Text>
+                      <TouchableOpacity
+                        style={[common.navyBtn, { marginTop: 14, paddingHorizontal: 24 }]}
+                        onPress={() => setPreviewRetryTick(t => t + 1)}
+                      >
+                        <Text style={common.navyBtnText}>Try Again</Text>
+                      </TouchableOpacity>
+                    </>
+                  ) : file?.uri ? (
+                    <ActivityIndicator size="small" color={NAVY} style={{ marginTop: 8 }} />
+                  ) : null}
                 </View>
               )}
             </View>

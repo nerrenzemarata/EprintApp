@@ -19,6 +19,7 @@ import android.os.FileObserver
 import android.provider.Settings
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import expo.modules.kotlin.Promise
@@ -233,6 +234,18 @@ class BluetoothReceiverModule : Module() {
                 })
                 promise.resolve(true)
             } catch (e: Exception) { promise.reject("BT_ERR", e.message ?: "Error", e) }
+        }
+        // Lets the caller skip re-showing the "make visible" consent dialog
+        // when the adapter is already discoverable (e.g. from a prior visit,
+        // requested with an indefinite duration and never turned off).
+        AsyncFunction("isDiscoverable") { promise: Promise ->
+            try {
+                val adapter = getBluetoothAdapter()
+                @Suppress("DEPRECATION")
+                promise.resolve(adapter?.scanMode == BluetoothAdapter.SCAN_MODE_CONNECTABLE_DISCOVERABLE)
+            } catch (e: Exception) {
+                promise.resolve(false)
+            }
         }
 
         // ── Start ──────────────────────────────────────────────────────────
@@ -614,7 +627,9 @@ class BluetoothReceiverModule : Module() {
             }
         }
         pairingReceiver = receiver
-        ctx.registerReceiver(receiver, IntentFilter(BluetoothDevice.ACTION_PAIRING_REQUEST))
+        ContextCompat.registerReceiver(
+            ctx, receiver, IntentFilter(BluetoothDevice.ACTION_PAIRING_REQUEST), RECEIVER_NOT_EXPORTED
+        )
     }
 
     private fun unregisterPairingAutoAccept() {

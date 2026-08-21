@@ -40,3 +40,12 @@ yarn-error.*
 # generated native folders
 /ios
 /android
+
+# Per-module native build output (Gradle) — regenerated on every build, and
+# deep nested paths under here (e.g. .transforms/.../*.dex) exceed Windows'
+# path-length limit when git tries to index them.
+modules/*/android/build/
+modules/*/ios/build/
+
+# Reference-only artifacts pulled from the old tablet (large binaries, not project source)
+/.reference

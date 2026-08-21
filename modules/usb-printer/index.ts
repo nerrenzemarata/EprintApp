@@ -1,6 +1,7 @@
-import { requireNativeModule } from 'expo-modules-core';
+import { requireNativeModule, EventEmitter } from 'expo-modules-core';
 
 const UsbPrinterNative = requireNativeModule('UsbPrinter');
+const emitter = new EventEmitter(UsbPrinterNative);
 
 export interface UsbPrinterInfo {
   found: boolean;
@@ -120,5 +121,20 @@ export const UsbPrinter = {
     message: string;
   }> {
     return UsbPrinterNative.checkPrinterStatus(host, port);
+  },
+
+  /** Reads standard IPP marker (ink/toner) attributes. `supported: false` means the printer doesn't report levels — not an error. */
+  getInkLevels(host: string, port: number = 631): Promise<{
+    supported: boolean;
+    markers: Array<{ name: string; color: string; type: string; level: number }>;
+    /** Present only when supported is false — what IPP and SNMP each reported, for diagnosing why. */
+    reason?: string;
+  }> {
+    return UsbPrinterNative.getInkLevels(host, port);
+  },
+
+  /** Fired after each copy finishes sending during printDirect — real per-copy progress, not a timed estimate. */
+  onPrintProgress(cb: (e: { copy: number; totalCopies: number }) => void) {
+    return emitter.addListener('onPrintProgress', cb);
   },
 };

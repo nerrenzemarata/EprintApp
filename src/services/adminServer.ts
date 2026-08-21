@@ -9,17 +9,29 @@
  * in-app AdminDashboardScreen uses, so the two can never drift apart.
  */
 
+import * as FileSystem from 'expo-file-system/legacy';
 import { FileServer, AdminRequestEvent } from '../../modules/file-server';
 import {
   getTransactions, getTotalRevenue, getTodayRevenue,
   getAllPricing, updatePricing,
-  createVoucher, getAllVouchers, deleteVoucher,
+  createVouchers, getAllVouchers, deleteVoucher,
   getAllTemplates, getAllSubscriptions, deleteTemplate,
   validateAdmin, getSetting, setSetting,
+  getSurveyStats, getSurveyResponses,
+  createBackup, resetAllData, getBackups,
+  getSalesReport,
+  getAdminUsername, updateAdminPassword,
 } from '../database';
+import { printSurveyReport } from './surveyReport';
+import { printSalesReport } from './salesReport';
+import { SURVEY_QUESTION_FIELDS, SURVEY_QUESTION_DEFAULTS } from './surveyQuestions';
 import { getPrinterConfig, setPrinterConfig } from './printerConfig';
-import { loadESP32IP, saveESP32IP } from '../bluetooth/ESP32Service';
+import { loadESP32IP, saveESP32IP, discoverESP32Devices, connectToESP32 } from '../bluetooth/ESP32Service';
+import { UsbPrinter } from '../../modules/usb-printer';
+import { getMachineName, setMachineName, getNotifyNumber, setNotifyNumber } from './smsAlerts';
+import { PHOTO2X2_PACKAGES, photo2x2PriceKey } from './photo2x2Packages';
 import { checkAndAutoToggleSystem, isAutoDetectEnabled, setAutoDetectEnabled } from './readinessCheck';
+import { getBatteryStatus } from './battery';
 
 export const ADMIN_PORT = 8090;
 
@@ -117,10 +129,85 @@ const handleRequest = async (e: AdminRequestEvent) => {
       await setSetting('system_enabled', body.enabled ? '1' : '0');
       return respond(requestId, 200, 'application/json', json({ ok: true }));
     }
+    if (method === 'GET' && path === '/api/battery') {
+      return respond(requestId, 200, 'application/json', json({ ok: true, battery: await getBatteryStatus() }));
+    }
+    if (method === 'GET' && path === '/api/free-print') {
+      const v = await getSetting('free_print_enabled', '0');
+      return respond(requestId, 200, 'application/json', json({ ok: true, enabled: v === '1' }));
+    }
+    if (method === 'POST' && path === '/api/free-print') {
+      await setSetting('free_print_enabled', body.enabled ? '1' : '0');
+      return respond(requestId, 200, 'application/json', json({ ok: true }));
+    }
     if (method === 'POST' && path === '/api/check-readiness') {
       const result = await checkAndAutoToggleSystem();
       return respond(requestId, 200, 'application/json', json({ ok: true, ...result }));
     }
+    if (method === 'GET' && path === '/api/survey') {
+      const [enabled, stats, rewardAmount, rewardExpiryDays, rewardEnabled, questions] = await Promise.all([
+        getSetting('survey_enabled', '1'), getSurveyStats(),
+        getSetting('survey_reward_amount', '10'), getSetting('survey_reward_expiry_days', '0'),
+        getSetting('survey_reward_enabled', '1'),
+        Promise.all(SURVEY_QUESTION_FIELDS.map(f => getSetting(f.key, SURVEY_QUESTION_DEFAULTS[f.key]))),
+      ]);
+      const questionValues: any = {};
+      SURVEY_QUESTION_FIELDS.forEach((f, i) => { questionValues[f.key] = questions[i]; });
+      return respond(requestId, 200, 'application/json', json({ ok: true, enabled: enabled !== '0', stats, rewardAmount, rewardExpiryDays, rewardEnabled: rewardEnabled !== '0', questions: questionValues }));
+    }
+    if (method === 'POST' && path === '/api/survey/questions') {
+      await Promise.all(
+        SURVEY_QUESTION_FIELDS.map(f => setSetting(f.key, String(body[f.key] ?? '').trim() || SURVEY_QUESTION_DEFAULTS[f.key]))
+      );
+      return respond(requestId, 200, 'application/json', json({ ok: true }));
+    }
+    if (method === 'POST' && path === '/api/survey/reward/enable') {
+      await setSetting('survey_reward_enabled', body.enabled ? '1' : '0');
+      return respond(requestId, 200, 'application/json', json({ ok: true }));
+    }
+    if (method === 'POST' && path === '/api/survey/enable') {
+      await setSetting('survey_enabled', body.enabled ? '1' : '0');
+      return respond(requestId, 200, 'application/json', json({ ok: true }));
+    }
+    if (method === 'POST' && path === '/api/survey/reward') {
+      const amount = parseFloat(body.amount);
+      const days = parseInt(body.days, 10);
+      if (isNaN(amount) || amount <= 0) return respond(requestId, 400, 'application/json', json({ ok: false, message: 'Invalid reward amount.' }));
+      if (isNaN(days) || days < 0) return respond(requestId, 400, 'application/json', json({ ok: false, message: 'Invalid expiry days.' }));
+      await Promise.all([
+        setSetting('survey_reward_amount', String(amount)),
+        setSetting('survey_reward_expiry_days', String(days)),
+      ]);
+      return respond(requestId, 200, 'application/json', json({ ok: true }));
+    }
+
+    if (method === 'GET' && path === '/api/survey/responses') {
+      return respond(requestId, 200, 'application/json', json({ ok: true, responses: await getSurveyResponses(200) }));
+    }
+    if (method === 'POST' && path === '/api/survey/print') {
+      await printSurveyReport();
+      return respond(requestId, 200, 'application/json', json({ ok: true }));
+    }
+
+    if (method === 'POST' && path === '/api/backup') {
+      const backup = await createBackup();
+      return respond(requestId, 200, 'application/json', json({ ok: true, backup }));
+    }
+    if (method === 'POST' && path === '/api/backup/reset') {
+      const result = await resetAllData();
+      return respond(requestId, 200, 'application/json', json({ ok: true, ...result }));
+    }
+    if (method === 'GET' && path === '/api/backups') {
+      return respond(requestId, 200, 'application/json', json({ ok: true, backups: await getBackups() }));
+    }
+    if (method === 'GET' && path === '/api/sales') {
+      return respond(requestId, 200, 'application/json', json({ ok: true, report: await getSalesReport() }));
+    }
+    if (method === 'POST' && path === '/api/sales/print') {
+      await printSalesReport();
+      return respond(requestId, 200, 'application/json', json({ ok: true }));
+    }
+
     if (method === 'GET' && path === '/api/auto-detect') {
       return respond(requestId, 200, 'application/json', json({ ok: true, enabled: await isAutoDetectEnabled() }));
     }
@@ -148,18 +235,80 @@ const handleRequest = async (e: AdminRequestEvent) => {
       return respond(requestId, 200, 'application/json', json({ ok: true }));
     }
 
+    if (method === 'GET' && path === '/api/photo-pricing') {
+      const pricesBw: Record<string, number> = {};
+      const pricesColor: Record<string, number> = {};
+      await Promise.all(PHOTO2X2_PACKAGES.map(async p => {
+        pricesBw[p.id] = parseFloat(await getSetting(photo2x2PriceKey(p.id, 'bw'), String(p.defaultPriceBw))) || p.defaultPriceBw;
+        pricesColor[p.id] = parseFloat(await getSetting(photo2x2PriceKey(p.id, 'color'), String(p.defaultPriceColor))) || p.defaultPriceColor;
+      }));
+      return respond(requestId, 200, 'application/json', json({ ok: true, packages: PHOTO2X2_PACKAGES, pricesBw, pricesColor }));
+    }
+    if (method === 'POST' && path === '/api/photo-pricing') {
+      const price = parseFloat(body.price);
+      const mode = body.mode === 'color' ? 'color' : 'bw';
+      if (!body.id || isNaN(price) || price <= 0) {
+        return respond(requestId, 400, 'application/json', json({ ok: false, message: 'Invalid price.' }));
+      }
+      await setSetting(photo2x2PriceKey(String(body.id), mode), String(price));
+      return respond(requestId, 200, 'application/json', json({ ok: true }));
+    }
+
     if (method === 'GET' && path === '/api/vouchers') {
       return respond(requestId, 200, 'application/json', json({ ok: true, vouchers: await getAllVouchers() }));
     }
     if (method === 'POST' && path === '/api/vouchers') {
       const amount = parseFloat(body.amount);
       if (isNaN(amount) || amount <= 0) return respond(requestId, 400, 'application/json', json({ ok: false, message: 'Invalid amount.' }));
-      const voucher = await createVoucher(amount);
-      return respond(requestId, 200, 'application/json', json({ ok: true, voucher }));
+      const qty = parseInt(body.quantity, 10);
+      const quantity = isNaN(qty) || qty < 1 ? 1 : Math.min(qty, 100);
+      const daysInput = parseInt(body.expiryDays, 10);
+      const expiryDays = isNaN(daysInput) || daysInput < 0 ? 0 : daysInput;
+      const created = await createVouchers(quantity, amount, expiryDays, 'admin');
+      return respond(requestId, 200, 'application/json', json({ ok: true, vouchers: created }));
     }
     if (method === 'POST' && path === '/api/vouchers/delete') {
       if (!body.code) return respond(requestId, 400, 'application/json', json({ ok: false, message: 'Missing code.' }));
       await deleteVoucher(body.code);
+      return respond(requestId, 200, 'application/json', json({ ok: true }));
+    }
+
+    if (method === 'GET' && path === '/api/template-settings') {
+      const [expiryHours, subscriptionPrice] = await Promise.all([
+        getSetting('template_expiry_hours', '2'), getSetting('subscription_price', '99'),
+      ]);
+      return respond(requestId, 200, 'application/json', json({ ok: true, expiryHours, subscriptionPrice }));
+    }
+    if (method === 'POST' && path === '/api/template-settings') {
+      const hours = parseFloat(body.expiryHours);
+      const price = parseFloat(body.subscriptionPrice);
+      if (isNaN(hours) || hours <= 0) return respond(requestId, 400, 'application/json', json({ ok: false, message: 'Invalid expiry hours.' }));
+      if (isNaN(price) || price <= 0) return respond(requestId, 400, 'application/json', json({ ok: false, message: 'Invalid subscription price.' }));
+      await Promise.all([
+        setSetting('template_expiry_hours', String(hours)),
+        setSetting('subscription_price', String(price)),
+      ]);
+      return respond(requestId, 200, 'application/json', json({ ok: true }));
+    }
+
+    if (method === 'GET' && path === '/api/alerts') {
+      const [machineName, notifyNumber] = await Promise.all([getMachineName(), getNotifyNumber()]);
+      return respond(requestId, 200, 'application/json', json({ ok: true, machineName, notifyNumber }));
+    }
+    if (method === 'POST' && path === '/api/alerts') {
+      await Promise.all([
+        setMachineName(String(body.machineName ?? '')),
+        setNotifyNumber(String(body.notifyNumber ?? '')),
+      ]);
+      return respond(requestId, 200, 'application/json', json({ ok: true }));
+    }
+
+    if (method === 'POST' && path === '/api/change-password') {
+      const current = String(body.currentPassword || '');
+      const next = String(body.newPassword || '');
+      const username = await getAdminUsername();
+      const result = await updateAdminPassword(username, current, next);
+      if (!result.ok) return respond(requestId, 400, 'application/json', json({ ok: false, message: result.message }));
       return respond(requestId, 200, 'application/json', json({ ok: true }));
     }
 
@@ -186,6 +335,52 @@ const handleRequest = async (e: AdminRequestEvent) => {
       await setPrinterConfig({ name: body.name || body.host, host: body.host, port });
       return respond(requestId, 200, 'application/json', json({ ok: true }));
     }
+    if (method === 'POST' && path === '/api/printer/scan') {
+      const printers = await UsbPrinter.discoverNetworkPrinters(4000);
+      return respond(requestId, 200, 'application/json', json({ ok: true, printers }));
+    }
+    // Manual "Upload & Print" — a file picked in the browser (base64-encoded,
+    // since this channel is JSON-only) is written to cache and sent straight
+    // to the configured printer via IPP. Copies capped lower than the in-app
+    // Test Print flow (10 vs. the usual 50) so a job can't outlast the 90s
+    // request budget above.
+    if (method === 'POST' && path === '/api/print') {
+      const filename = String(body.filename || `remote_${Date.now()}.pdf`).replace(/[:*?"<>|]/g, '_');
+      const mimeType = String(body.mimeType || 'application/pdf');
+      const dataBase64 = String(body.dataBase64 || '');
+      if (!dataBase64) return respond(requestId, 400, 'application/json', json({ ok: false, message: 'No file data received.' }));
+      const cfg = await getPrinterConfig();
+      if (!cfg) return respond(requestId, 400, 'application/json', json({ ok: false, message: 'No printer configured. Set one up in the Printer tab first.' }));
+      const copies = Math.max(1, Math.min(parseInt(body.copies, 10) || 1, 10));
+      const color = body.color !== false;
+      const fileUri = `${FileSystem.cacheDirectory}remote_print_${Date.now()}_${filename}`;
+      try {
+        await FileSystem.writeAsStringAsync(fileUri, dataBase64, { encoding: FileSystem.EncodingType.Base64 });
+        await UsbPrinter.printDirect(cfg.host, fileUri, mimeType, [], copies, cfg.port, color);
+        return respond(requestId, 200, 'application/json', json({ ok: true }));
+      } catch (e: any) {
+        return respond(requestId, 500, 'application/json', json({ ok: false, message: e?.message ?? 'Print failed.' }));
+      } finally {
+        FileSystem.deleteAsync(fileUri, { idempotent: true }).catch(() => {});
+      }
+    }
+
+    if (method === 'POST' && path === '/api/printer/test') {
+      const cfg = await getPrinterConfig();
+      if (!cfg) return respond(requestId, 400, 'application/json', json({ ok: false, message: 'No printer configured.' }));
+      try {
+        await UsbPrinter.testPrint(cfg.host, cfg.port);
+        return respond(requestId, 200, 'application/json', json({ ok: true }));
+      } catch (e: any) {
+        return respond(requestId, 500, 'application/json', json({ ok: false, message: e?.message ?? 'Test print failed.' }));
+      }
+    }
+    if (method === 'POST' && path === '/api/printer/ink') {
+      const cfg = await getPrinterConfig();
+      if (!cfg) return respond(requestId, 400, 'application/json', json({ ok: false, message: 'No printer configured.' }));
+      const ink = await UsbPrinter.getInkLevels(cfg.host, cfg.port);
+      return respond(requestId, 200, 'application/json', json({ ok: true, ink }));
+    }
 
     if (method === 'GET' && path === '/api/esp32') {
       return respond(requestId, 200, 'application/json', json({ ok: true, ip: await loadESP32IP() }));
@@ -194,6 +389,14 @@ const handleRequest = async (e: AdminRequestEvent) => {
       if (!body.ip) return respond(requestId, 400, 'application/json', json({ ok: false, message: 'Invalid IP.' }));
       await saveESP32IP(body.ip);
       return respond(requestId, 200, 'application/json', json({ ok: true }));
+    }
+    if (method === 'POST' && path === '/api/esp32/scan') {
+      const devices = await discoverESP32Devices();
+      return respond(requestId, 200, 'application/json', json({ ok: true, devices }));
+    }
+    if (method === 'POST' && path === '/api/esp32/test') {
+      const ok = await connectToESP32();
+      return respond(requestId, 200, 'application/json', json({ ok: true, connected: ok }));
     }
 
     return respond(requestId, 404, 'application/json', json({ ok: false, message: 'Unknown endpoint.' }));
@@ -291,6 +494,7 @@ main{padding:14px}
 <script>
 var TOKEN = localStorage.getItem('eprint_admin_token') || '';
 var TAB = 'overview';
+var QUESTION_FIELDS = ${JSON.stringify(SURVEY_QUESTION_FIELDS)};
 var TABS = [
   {k:'overview', l:'📊 Overview'},
   {k:'transactions', l:'🧾 Transactions'},
@@ -298,10 +502,49 @@ var TABS = [
   {k:'vouchers', l:'🎟️ Vouchers'},
   {k:'templates', l:'📋 Templates'},
   {k:'printer', l:'🖨️ Printer'},
+  {k:'print', l:'📤 Print File'},
   {k:'esp32', l:'💵 Cash Acceptor'},
   {k:'camera', l:'📷 Camera'},
+  {k:'survey', l:'📝 Survey'},
+  {k:'backup', l:'💾 Backup'},
 ];
-var CAMERA_PORT = 8082;
+// The plain-HTTP camera port (8082) is for the tablet's own in-app WebView only.
+// This page is HTTPS, so its own camera/mic traffic must also be HTTPS — both to
+// avoid mixed-content blocking and because getUserMedia() (the mic) requires a
+// secure origin. CAMERA_TLS_PORT is a self-signed HTTPS mirror of the same feed.
+var CAMERA_TLS_PORT = 8444;
+
+// "September 2, 2026" style everywhere — never the device's ambiguous default numeric format.
+function fmtDate(iso){
+  if(!iso) return '—';
+  var d = new Date(iso);
+  if (isNaN(d.getTime())) return '—';
+  return d.toLocaleDateString('en-US', {month:'long', day:'numeric', year:'numeric'});
+}
+function fmtDateTime(iso){
+  if(!iso) return '—';
+  var d = new Date(iso);
+  if (isNaN(d.getTime())) return '—';
+  return d.toLocaleString('en-US', {month:'long', day:'numeric', year:'numeric', hour:'numeric', minute:'2-digit'});
+}
+
+var TX_PERIOD = 'all';
+var TX_PERIODS = [
+  {k:'all', l:'All'}, {k:'today', l:'Today'}, {k:'week', l:'This Week'},
+  {k:'month', l:'This Month'}, {k:'year', l:'This Year'},
+];
+function filterTxByPeriod(txs, period){
+  if (period === 'all') return txs;
+  var now = new Date();
+  var startOfToday = new Date(now); startOfToday.setUTCHours(0,0,0,0);
+  var boundary;
+  if (period === 'today') boundary = startOfToday;
+  else if (period === 'week') { boundary = new Date(startOfToday); boundary.setUTCDate(boundary.getUTCDate() - 6); }
+  else if (period === 'month') boundary = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+  else boundary = new Date(Date.UTC(now.getUTCFullYear(), 0, 1));
+  return txs.filter(function(t){ return new Date(t.timestamp) >= boundary; });
+}
+function setTxPeriod(p){ TX_PERIOD = p; render(); }
 
 function toast(msg){
   var t=document.getElementById('toast');
@@ -379,6 +622,8 @@ function showApp(){
 
 function render(){
   if (camPollTimer) { clearInterval(camPollTimer); camPollTimer = null; }
+  if (micActive) { stopMic(); micActive = false; }
+  if (listenActive) { stopListen(); listenActive = false; }
   TABS.forEach(function(t){
     var b=document.getElementById('tab-'+t.k);
     if(b) b.className = (t.k===TAB) ? 'active' : '';
@@ -387,33 +632,186 @@ function render(){
   main.innerHTML='<div class="empty">Loading…</div>';
   var renderers = {
     overview: renderOverview, transactions: renderTransactions, pricing: renderPricing,
-    vouchers: renderVouchers, templates: renderTemplates, printer: renderPrinter, esp32: renderEsp32,
-    camera: renderCamera,
+    vouchers: renderVouchers, templates: renderTemplates, printer: renderPrinter, print: renderPrintFile, esp32: renderEsp32,
+    camera: renderCamera, survey: renderSurveyTab, backup: renderBackupTab,
   };
   (renderers[TAB] || renderOverview)(main);
 }
 
+function batteryIcon(b){
+  if (!b || b.percent < 0) return '🔋';
+  if (b.charging) return '⚡';
+  if (b.percent <= 20) return '🪫';
+  return '🔋';
+}
+function batteryColor(b){
+  if (!b || b.percent < 0) return '#9ca3af';
+  if (b.charging || b.percent > 50) return '#22c55e';
+  if (b.percent > 20) return '#f0b429';
+  return '#ef4444';
+}
+function batteryText(b){
+  if (!b || b.percent < 0) return 'Battery status unavailable on this device.';
+  return b.percent + '%' + (b.charging ? ' · Charging' : '');
+}
 function renderOverview(main){
-  Promise.all([api('/api/stats'), api('/api/system'), api('/api/auto-detect')]).then(function(r){
-    var d = r[0], sys = r[1], auto = r[2];
+  Promise.all([api('/api/stats'), api('/api/system'), api('/api/auto-detect'), api('/api/alerts'), api('/api/free-print'), api('/api/sales'), api('/api/battery')]).then(function(r){
+    var d = r[0], sys = r[1], auto = r[2], alerts = r[3], freePrint = r[4], sales = r[5].report, battery = r[6].battery;
+    window.__lastSales = sales;
+    var dailyRows = sales.dailyBreakdown.map(function(day){
+      var isBusiest = sales.busiestDay && sales.busiestDay.dow === day.dow;
+      return '<div class="row"' + (isBusiest ? ' style="font-weight:800;color:#f0b429"' : '') + '>' +
+        '<div class="name">' + day.dayName + (isBusiest ? ' 🏆' : '') + '</div>' +
+        '<div class="sub">' + day.jobs + ' jobs · ₱' + day.revenue.toFixed(0) + '</div>' +
+      '</div>';
+    }).join('');
     main.innerHTML =
       '<div class="stats-row">' +
         '<div class="stat"><div class="val">₱'+d.totalRevenue.toFixed(0)+'</div><div class="lbl">Total</div></div>' +
         '<div class="stat"><div class="val">₱'+d.todayRevenue.toFixed(0)+'</div><div class="lbl">Today</div></div>' +
         '<div class="stat"><div class="val">'+d.totalTx+'</div><div class="lbl">Orders</div></div>' +
+        '<div class="stat"><div class="val">'+sales.today.copies+'</div><div class="lbl">Copies Today</div></div>' +
       '</div>' +
+      '<div class="section-label">Sales Report</div>' +
+      '<div class="stats-row">' +
+        '<div class="stat"><div class="val">₱'+sales.today.revenue.toFixed(0)+'</div><div class="lbl">Today</div></div>' +
+        '<div class="stat"><div class="val">₱'+sales.week.revenue.toFixed(0)+'</div><div class="lbl">This Week</div></div>' +
+        '<div class="stat"><div class="val">₱'+sales.month.revenue.toFixed(0)+'</div><div class="lbl">This Month</div></div>' +
+        '<div class="stat"><div class="val">₱'+sales.year.revenue.toFixed(0)+'</div><div class="lbl">This Year</div></div>' +
+      '</div>' +
+      '<button id="printSalesBtn" style="margin-top:10px" onclick="printSalesReport()">🖨️ Print Sales Report</button>' +
+      '<div class="card" style="margin-top:12px"><div class="name" style="margin-bottom:4px">Daily Report (Monday – Sunday)</div>' + dailyRows + '</div>' +
       '<div class="section-label">Kiosk Status</div>' +
       '<div class="card row" style="border-left:4px solid '+(sys.enabled?'#22c55e':'#ef4444')+'">' +
         '<div><div class="name">'+(sys.enabled?'🟢 System Online':'🔴 System Disabled')+'</div>' +
         '<div class="sub">'+(sys.enabled?'Customers can print normally.':'Kiosk shows "Temporarily Unavailable".')+'</div></div>' +
         '<button class="mini-btn" style="background:'+(sys.enabled?'#ef4444':'#22c55e')+'" onclick="toggleSystem('+(!sys.enabled)+')">'+(sys.enabled?'Disable':'Enable')+'</button>' +
       '</div>' +
+      '<div class="card row" style="border-left:4px solid '+batteryColor(battery)+'">' +
+        '<div><div class="name">'+batteryIcon(battery)+' Tablet Battery</div>' +
+        '<div class="sub">'+batteryText(battery)+'</div></div>' +
+      '</div>' +
       '<div class="card row" style="border-left:4px solid '+(auto.enabled?'#22c55e':'#9ca3af')+'">' +
         '<div><div class="name">🔍 Auto-Detect Printer &amp; Cash Acceptor</div>' +
         '<div class="sub">'+(auto.enabled?'Checking every 30s — auto-disables the kiosk if either goes offline.':'Off — use manual Disable/Enable above.')+'</div></div>' +
         '<button id="autoDetectBtn" class="mini-btn" style="background:'+(auto.enabled?'#ef4444':'#22c55e')+'" onclick="toggleAutoDetect('+(!auto.enabled)+')">'+(auto.enabled?'Turn Off':'Turn On')+'</button>' +
+      '</div>' +
+      '<div class="card row" style="border-left:4px solid '+(freePrint.enabled?'#f0b429':'#9ca3af')+'">' +
+        '<div><div class="name">🆓 Free Print Mode</div>' +
+        '<div class="sub">'+(freePrint.enabled?'A "Free Print" button shows on Payment — skips payment for testing.':'Off — customers must pay normally.')+'</div></div>' +
+        '<button class="mini-btn" style="background:'+(freePrint.enabled?'#ef4444':'#22c55e')+'" onclick="toggleFreePrint('+(!freePrint.enabled)+')">'+(freePrint.enabled?'Turn Off':'Turn On')+'</button>' +
+      '</div>' +
+      '<div class="section-label">Machine Name &amp; SMS Alerts</div>' +
+      '<div class="card">' +
+        '<label>Machine Name</label><input id="machineName" value="'+(alerts.machineName||'').replace(/"/g,'&quot;')+'" placeholder="EPrint Kiosk">' +
+        '<label>Notify Number (SMS alerts)</label><input id="notifyNumber" value="'+(alerts.notifyNumber||'').replace(/"/g,'&quot;')+'" placeholder="09550732496">' +
+        '<div class="sub" style="margin:-8px 0 12px">This number can also text the kiosk: SALES, INK LEVEL, REMOTE LINK, or TAILSCALE to get an instant reply back.</div>' +
+      '<div class="sub" style="margin:0 0 12px;color:#ef4444">⚠️ On this tablet, keep mobile data OFF whenever WiFi is available — the cellular carrier can conflict with local printer/cash-acceptor access. Tailscale itself can stay connected permanently.</div>' +
+        '<button onclick="saveAlerts()">Save</button>' +
+      '</div>' +
+      '<div class="section-label">Change Admin Password</div>' +
+      '<div class="card">' +
+        '<label>Current Password</label><input id="curPass" type="password" placeholder="Current password">' +
+        '<label>New Password</label><input id="newPass" type="password" placeholder="At least 4 characters">' +
+        '<label>Confirm New Password</label><input id="confirmPass" type="password" placeholder="Retype new password">' +
+        '<button onclick="doChangePassword()">Change Password</button>' +
       '</div>';
   }).catch(function(e){ main.innerHTML='<div class="empty">'+e.message+'</div>'; });
+}
+function saveAlerts(){
+  var machineName = document.getElementById('machineName').value;
+  var notifyNumber = document.getElementById('notifyNumber').value;
+  api('/api/alerts',{method:'POST',body:{machineName:machineName,notifyNumber:notifyNumber}})
+    .then(function(){ toast('Saved'); }).catch(function(e){ toast(e.message); });
+}
+function doChangePassword(){
+  var cur = document.getElementById('curPass').value;
+  var next = document.getElementById('newPass').value;
+  var confirm2 = document.getElementById('confirmPass').value;
+  if (!cur || !next || !confirm2) { toast('Fill in all three password fields.'); return; }
+  if (next !== confirm2) { toast('New password and confirmation do not match.'); return; }
+  api('/api/change-password',{method:'POST',body:{currentPassword:cur,newPassword:next}})
+    .then(function(){ toast('Password changed'); render(); }).catch(function(e){ toast(e.message); });
+}
+function toggleSurvey(enable){
+  api('/api/survey/enable',{method:'POST',body:{enabled:enable}}).then(function(){ toast(enable?'Survey enabled':'Survey disabled'); render(); }).catch(function(e){ toast(e.message); });
+}
+function toggleReward(enable){
+  api('/api/survey/reward/enable',{method:'POST',body:{enabled:enable}}).then(function(){ toast(enable?'Reward voucher enabled':'Reward voucher disabled'); render(); }).catch(function(e){ toast(e.message); });
+}
+function saveQuestions(){
+  var body = {};
+  QUESTION_FIELDS.forEach(function(f){ body[f.key] = document.getElementById('q_'+f.key).value; });
+  api('/api/survey/questions',{method:'POST',body:body}).then(function(){ toast('Question wording saved'); render(); }).catch(function(e){ toast(e.message); });
+}
+function resetQuestions(){
+  // Blank values fall back to the built-in defaults server-side.
+  QUESTION_FIELDS.forEach(function(f){ document.getElementById('q_'+f.key).value = ''; });
+  saveQuestions();
+}
+function saveSurveyReward(){
+  var amt = document.getElementById('rewardAmt').value;
+  var days = document.getElementById('rewardDays').value;
+  api('/api/survey/reward',{method:'POST',body:{amount:amt,days:days}}).then(function(){ toast('Reward settings saved'); render(); }).catch(function(e){ toast(e.message); });
+}
+function fmtBackupSize(bytes){
+  if (bytes >= 1024*1024) return (bytes/(1024*1024)).toFixed(1)+' MB';
+  if (bytes >= 1024) return (bytes/1024).toFixed(1)+' KB';
+  return bytes+' B';
+}
+function renderBackupTab(main){
+  api('/api/backups').then(function(r){
+    var backups = r.backups;
+    var html =
+      '<div class="card"><div class="sub">Create a manual backup any time, or wipe transactions/vouchers/templates/subscriptions/survey data (backed up first automatically).</div></div>' +
+      '<div class="inline" style="gap:10px">' +
+        '<button id="backupBtn" class="mini-btn" style="flex:1;background:#1a2a6c" onclick="doBackup()">Create Backup Now</button>' +
+        '<button id="resetBtn" class="mini-btn" style="flex:1;background:#ef4444" onclick="doResetAll()">Reset All Data</button>' +
+      '</div>' +
+      '<div class="section-label">Backup History ('+backups.length+')</div>';
+    if (!backups.length) {
+      html += '<div class="empty">No backups yet — tap "Create Backup Now" above</div>';
+    } else {
+      html += '<div class="card">';
+      backups.forEach(function(b){
+        html += '<div class="row"><div><div class="name">'+b.fileName+'</div>' +
+          '<div class="sub">'+fmtDateTime(new Date(b.modifiedAt).toISOString())+' · '+fmtBackupSize(b.size)+'</div></div></div>';
+      });
+      html += '</div>';
+    }
+    main.innerHTML = html;
+  }).catch(function(e){ main.innerHTML='<div class="empty">'+e.message+'</div>'; });
+}
+function backupSummary(b){
+  return b.fileName + '\\n\\n' +
+    'Transactions: ' + b.counts.transactions + '\\n' +
+    'Vouchers: ' + b.counts.vouchers + '\\n' +
+    'Templates: ' + b.counts.templates + '\\n' +
+    'Subscriptions: ' + b.counts.subscriptions + '\\n' +
+    'Survey Responses: ' + b.counts.surveyResponses;
+}
+function doBackup(){
+  var btn=document.getElementById('backupBtn');
+  btn.disabled=true; btn.textContent='Backing up…';
+  api('/api/backup',{method:'POST',timeoutMs:20000}).then(function(d){
+    alert('Backup Created\\n\\n' + backupSummary(d.backup));
+    render();
+  }).catch(function(e){ toast(e.message); }).finally(function(){ btn.disabled=false; btn.textContent='Create Backup Now'; });
+}
+function doResetAll(){
+  if(!confirm('Reset All Data?\\n\\nThis permanently deletes all transactions, vouchers, templates, subscriptions, and survey responses. Pricing, settings, and your admin login are kept.\\n\\nA backup of everything is saved automatically first, so nothing is lost for good.\\n\\nContinue?')) return;
+  var btn=document.getElementById('resetBtn');
+  btn.disabled=true; btn.textContent='Resetting…';
+  api('/api/backup/reset',{method:'POST',timeoutMs:20000}).then(function(d){
+    alert('Backup & Reset Complete\\n\\n' + backupSummary(d.backup));
+    render();
+  }).catch(function(e){ toast(e.message); }).finally(function(){ btn.disabled=false; btn.textContent='Reset All Data'; });
+}
+function printSalesReport(){
+  var btn=document.getElementById('printSalesBtn');
+  btn.disabled=true; btn.textContent='Printing…';
+  api('/api/sales/print',{method:'POST',timeoutMs:20000}).then(function(){ toast('Sales report sent to printer'); })
+    .catch(function(e){ toast(e.message); }).finally(function(){ btn.disabled=false; btn.textContent='🖨️ Print Sales Report'; });
 }
 function toggleAutoDetect(enable){
   var btn=document.getElementById('autoDetectBtn');
@@ -435,14 +833,22 @@ function toggleSystem(enable){
   if(!enable && !confirm('Disable the kiosk? Customers will not be able to start any job until you re-enable it.')) return;
   api('/api/system',{method:'POST',body:{enabled:enable}}).then(function(){ toast(enable?'System enabled':'System disabled'); render(); }).catch(function(e){ toast(e.message); });
 }
+function toggleFreePrint(enable){
+  api('/api/free-print',{method:'POST',body:{enabled:enable}}).then(function(){ toast(enable?'Free Print Mode on':'Free Print Mode off'); render(); }).catch(function(e){ toast(e.message); });
+}
 
 function renderTransactions(main){
   api('/api/transactions').then(function(d){
-    if(!d.transactions.length){ main.innerHTML='<div class="empty">No transactions yet</div>'; return; }
-    var html='<div class="card">';
-    d.transactions.forEach(function(t){
+    var pills = TX_PERIODS.map(function(p){
+      return '<button class="mini-btn" style="background:'+(TX_PERIOD===p.k?'#1a2a6c':'#9ca3af')+'" onclick="setTxPeriod(\\''+p.k+'\\')">'+p.l+'</button>';
+    }).join('');
+    var pillsRow = '<div class="inline" style="flex-wrap:wrap;margin-bottom:8px">'+pills+'</div>';
+    var filtered = filterTxByPeriod(d.transactions, TX_PERIOD);
+    if(!filtered.length){ main.innerHTML = pillsRow + '<div class="empty">No transactions'+(TX_PERIOD==='all'?' yet':' for this period')+'</div>'; return; }
+    var html = pillsRow + '<div class="card">';
+    filtered.forEach(function(t){
       html += '<div class="row"><div><div class="name">₱'+t.totalAmount.toFixed(2)+' · '+t.paymentMethod+'</div>' +
-        '<div class="sub">'+new Date(t.timestamp).toLocaleString()+' · '+t.copies+' copies · '+t.paperSize+'</div></div>' +
+        '<div class="sub">'+fmtDateTime(t.timestamp)+' · '+t.copies+' copies · '+t.paperSize+'</div></div>' +
         '<span class="badge">'+t.paymentStatus+'</span></div>';
     });
     html+='</div>';
@@ -451,7 +857,8 @@ function renderTransactions(main){
 }
 
 function renderPricing(main){
-  api('/api/pricing').then(function(d){
+  Promise.all([api('/api/pricing'), api('/api/photo-pricing')]).then(function(r){
+    var d = r[0], photo = r[1];
     var html='<div class="card">';
     d.pricing.forEach(function(p,i){
       var id='price_'+i;
@@ -460,6 +867,18 @@ function renderPricing(main){
         '<button class="mini-btn" onclick="savePrice(\\''+p.paperSize+'\\',\\''+p.colorMode+'\\',\\''+id+'\\')">Save</button></div></div>';
     });
     html+='</div>';
+    html += '<div class="section-label">2×2 / 1×1 / Passport Photo Formats</div>';
+    photo.packages.forEach(function(pkg){
+      var bwId = 'photoPriceBw_'+pkg.id, colorId = 'photoPriceColor_'+pkg.id;
+      html += '<div class="card"><div class="name">'+pkg.label+'</div><div class="sub" style="margin-bottom:8px">'+pkg.desc+'</div>' +
+        '<div class="row"><div class="sub">Black &amp; White</div>' +
+        '<div class="inline"><input id="'+bwId+'" value="'+photo.pricesBw[pkg.id]+'" style="width:70px" inputmode="decimal">' +
+        '<button class="mini-btn" onclick="savePhotoPrice(\\''+pkg.id+'\\',\\'bw\\',\\''+bwId+'\\')">Save</button></div></div>' +
+        '<div class="row"><div class="sub">Color</div>' +
+        '<div class="inline"><input id="'+colorId+'" value="'+photo.pricesColor[pkg.id]+'" style="width:70px" inputmode="decimal">' +
+        '<button class="mini-btn" onclick="savePhotoPrice(\\''+pkg.id+'\\',\\'color\\',\\''+colorId+'\\')">Save</button></div></div>' +
+      '</div>';
+    });
     main.innerHTML = html;
   }).catch(function(e){ main.innerHTML='<div class="empty">'+e.message+'</div>'; });
 }
@@ -468,17 +887,49 @@ function savePrice(paperSize, colorMode, inputId){
   api('/api/pricing',{method:'POST',body:{paperSize:paperSize,colorMode:colorMode,price:price}})
     .then(function(){ toast('Price updated'); }).catch(function(e){ toast(e.message); });
 }
+function savePhotoPrice(id, mode, inputId){
+  var price = parseFloat(document.getElementById(inputId).value);
+  api('/api/photo-pricing',{method:'POST',body:{id:id,mode:mode,price:price}})
+    .then(function(){ toast('Price updated'); }).catch(function(e){ toast(e.message); });
+}
+
+var VOUCHER_FILTER = 'all';
+var VOUCHER_FILTERS = [
+  {k:'all', l:'All'}, {k:'active', l:'Active'}, {k:'expired', l:'Expired'},
+  {k:'used', l:'Used'}, {k:'survey', l:'Survey'},
+];
+function filterVouchers(vs, filter){
+  if (filter === 'all') return vs;
+  if (filter === 'survey') return vs.filter(function(v){ return v.source === 'survey'; });
+  return vs.filter(function(v){ return v.status === filter; });
+}
+function setVoucherFilter(f){ VOUCHER_FILTER = f; render(); }
 
 function renderVouchers(main){
   api('/api/vouchers').then(function(d){
-    var html = '<div class="card"><div class="inline">' +
-      '<input id="voucherAmt" placeholder="Amount" inputmode="decimal">' +
-      '<button class="mini-btn" onclick="genVoucher()">Generate</button></div></div>';
-    if(!d.vouchers.length){ html += '<div class="empty">No vouchers yet</div>'; }
+    var html = '<div class="card">' +
+      '<label>Amount (₱)</label><input id="voucherAmt" placeholder="0.00" inputmode="decimal">' +
+      '<div class="inline">' +
+        '<div style="flex:1"><label>Quantity</label><input id="voucherQty" value="1" inputmode="numeric"></div>' +
+        '<div style="flex:1"><label>Expiry (days, 0=never)</label><input id="voucherDays" value="0" inputmode="numeric"></div>' +
+      '</div>' +
+      '<button onclick="genVoucher()">Generate</button>' +
+    '</div>';
+
+    var pills = VOUCHER_FILTERS.map(function(f){
+      return '<button class="mini-btn" style="background:'+(VOUCHER_FILTER===f.k?'#1a2a6c':'#9ca3af')+'" onclick="setVoucherFilter(\\''+f.k+'\\')">'+f.l+'</button>';
+    }).join('');
+    html += '<div class="inline" style="flex-wrap:wrap;margin:10px 0">'+pills+'</div>';
+
+    var filtered = filterVouchers(d.vouchers, VOUCHER_FILTER);
+    if(!filtered.length){ html += '<div class="empty">No vouchers here</div>'; }
     else {
       html += '<div class="card">';
-      d.vouchers.forEach(function(v){
-        html += '<div class="row"><div><div class="name">'+v.code+'</div><div class="sub">₱'+v.amount.toFixed(2)+' · '+v.status+'</div></div>' +
+      filtered.forEach(function(v){
+        var expiryTxt = v.expiresAt ? ((v.status === 'expired' ? 'Expired ' : 'Expires ')+fmtDate(v.expiresAt)) : 'Never expires';
+        var surveyTag = v.source === 'survey' ? ' <span class="badge" style="background:rgba(124,58,237,0.12);color:#7c3aed">SURVEY</span>' : '';
+        html += '<div class="row"><div><div class="name">'+v.code+surveyTag+'</div><div class="sub">₱'+v.amount.toFixed(2)+' · '+v.status+'</div>' +
+          '<div class="sub">Created '+fmtDate(v.createdAt)+' · '+expiryTxt+'</div></div>' +
           '<div class="inline"><span class="badge">'+v.status+'</span><button class="del" onclick="delVoucher(\\''+v.code+'\\')">✕</button></div></div>';
       });
       html += '</div>';
@@ -489,7 +940,13 @@ function renderVouchers(main){
 function genVoucher(){
   var amt = parseFloat(document.getElementById('voucherAmt').value);
   if(!amt || amt<=0){ toast('Enter a valid amount'); return; }
-  api('/api/vouchers',{method:'POST',body:{amount:amt}}).then(function(){ toast('Voucher created'); render(); }).catch(function(e){ toast(e.message); });
+  var qty = parseInt(document.getElementById('voucherQty').value, 10);
+  if (!qty || qty < 1) qty = 1;
+  var days = parseInt(document.getElementById('voucherDays').value, 10);
+  if (!days || days < 0) days = 0;
+  api('/api/vouchers',{method:'POST',body:{amount:amt,quantity:qty,expiryDays:days}})
+    .then(function(d){ toast(d.vouchers.length+' voucher'+(d.vouchers.length>1?'s':'')+' created'); render(); })
+    .catch(function(e){ toast(e.message); });
 }
 function delVoucher(code){
   if(!confirm('Delete voucher '+code+'?')) return;
@@ -497,18 +954,45 @@ function delVoucher(code){
 }
 
 function renderTemplates(main){
-  api('/api/templates').then(function(d){
-    if(!d.templates.length){ main.innerHTML='<div class="empty">No templates saved</div>'; return; }
-    var html='<div class="card">';
-    d.templates.forEach(function(t){
-      html += '<div class="row"><div><div class="name">'+t.name+'</div>' +
-        '<div class="sub">'+(t.accountId?('Account: '+t.accountId):'Guest')+'</div></div>' +
-        '<div class="inline"><span class="badge">'+(t.isPermanent?'PERM':'TEMP')+'</span>' +
-        '<button class="del" onclick="delTemplate('+t.id+')">✕</button></div></div>';
-    });
-    html+='</div>';
+  Promise.all([api('/api/template-settings'), api('/api/templates'), api('/api/subscriptions')]).then(function(r){
+    var settings = r[0], templates = r[1].templates, subs = r[2].subscriptions;
+    var html =
+      '<div class="card">' +
+        '<label>Template Expiry (hours)</label><input id="expiryHours" value="'+settings.expiryHours+'" inputmode="decimal">' +
+        '<label>Subscription Price (₱)</label><input id="subPrice" value="'+settings.subscriptionPrice+'" inputmode="decimal">' +
+        '<button onclick="saveTemplateSettings()">Save</button>' +
+      '</div>' +
+      '<div class="section-label">All Templates ('+templates.length+')</div>';
+    if(!templates.length){ html += '<div class="empty">No templates saved</div>'; }
+    else {
+      html += '<div class="card">';
+      templates.forEach(function(t){
+        html += '<div class="row"><div><div class="name">'+t.name+'</div>' +
+          '<div class="sub">'+(t.accountId?('Account: '+t.accountId):'Guest')+'</div></div>' +
+          '<div class="inline"><span class="badge">'+(t.isPermanent?'PERM':'TEMP')+'</span>' +
+          '<button class="del" onclick="delTemplate('+t.id+')">✕</button></div></div>';
+      });
+      html += '</div>';
+    }
+    html += '<div class="section-label">Subscriptions ('+subs.length+')</div>';
+    if(!subs.length){ html += '<div class="empty">No subscriptions yet</div>'; }
+    else {
+      html += '<div class="card">';
+      subs.forEach(function(s){
+        html += '<div class="row"><div><div class="name">'+s.accountId+'</div>' +
+          '<div class="sub">'+fmtDate(s.createdAt)+'</div></div>' +
+          '<span class="badge">'+s.status.toUpperCase()+'</span></div>';
+      });
+      html += '</div>';
+    }
     main.innerHTML = html;
   }).catch(function(e){ main.innerHTML='<div class="empty">'+e.message+'</div>'; });
+}
+function saveTemplateSettings(){
+  var expiryHours = document.getElementById('expiryHours').value;
+  var subPrice = document.getElementById('subPrice').value;
+  api('/api/template-settings',{method:'POST',body:{expiryHours:expiryHours,subscriptionPrice:subPrice}})
+    .then(function(){ toast('Saved'); render(); }).catch(function(e){ toast(e.message); });
 }
 function delTemplate(id){
   if(!confirm('Delete this template?')) return;
@@ -520,7 +1004,15 @@ function renderPrinter(main){
     var p = d.printer;
     main.innerHTML =
       '<div class="card"><div class="row"><div><div class="name">Active Printer</div>' +
-      '<div class="sub">'+(p ? (p.name||p.host)+' — '+p.host+':'+p.port : 'Not configured')+'</div></div></div></div>' +
+      '<div class="sub">'+(p ? (p.name||p.host)+' — '+p.host+':'+p.port : 'Not configured')+'</div></div>' +
+      '<button class="mini-btn" id="testPrintBtn" style="background:#1a2a6c" onclick="doTestPrint()"'+(p?'':' disabled')+'>Test Print</button></div></div>' +
+      '<button id="checkInkBtn" onclick="checkInkLevels()"'+(p?'':' disabled')+'>🧪 Check Ink / Toner Levels</button>' +
+      '<div id="inkLevels"></div>' +
+      '<div class="section-label">Scan for Printers</div>' +
+      '<div class="card">' +
+        '<button id="scanPrinterBtn" onclick="scanPrinters()">🔍 Scan Network</button>' +
+        '<div id="printerResults"></div>' +
+      '</div>' +
       '<div class="section-label">Manual Setup</div>' +
       '<div class="card">' +
       '<label>Printer IP Address</label><input id="pHost" value="'+(p?p.host:'')+'" placeholder="192.168.1.50">' +
@@ -534,12 +1026,110 @@ function savePrinter(){
   if(!host||!port){ toast('Enter host and port'); return; }
   api('/api/printer',{method:'POST',body:{host:host,port:port,name:host}}).then(function(){ toast('Printer saved'); render(); }).catch(function(e){ toast(e.message); });
 }
+function scanPrinters(){
+  var btn=document.getElementById('scanPrinterBtn');
+  btn.disabled=true; btn.textContent='Scanning…';
+  api('/api/printer/scan',{method:'POST',timeoutMs:8000}).then(function(d){
+    var box=document.getElementById('printerResults');
+    if(!d.printers.length){ box.innerHTML='<div class="empty">No printers found</div>'; return; }
+    var html='';
+    d.printers.forEach(function(p,i){
+      html += '<div class="row"><div><div class="name">'+(p.name||p.host)+'</div><div class="sub">'+p.host+':'+p.port+'</div></div>' +
+        '<button class="mini-btn" onclick=\\'selectPrinter('+i+')\\'>Use</button></div>';
+    });
+    box.innerHTML = html;
+    window.__scannedPrinters = d.printers;
+  }).catch(function(e){ toast(e.message); }).finally(function(){ btn.disabled=false; btn.textContent='🔍 Scan Network'; });
+}
+function selectPrinter(i){
+  var p = window.__scannedPrinters[i];
+  api('/api/printer',{method:'POST',body:{host:p.host,port:p.port,name:p.name||p.host}})
+    .then(function(){ toast('Printer saved'); render(); }).catch(function(e){ toast(e.message); });
+}
+function doTestPrint(){
+  var btn=document.getElementById('testPrintBtn');
+  btn.disabled=true; btn.textContent='Printing…';
+  api('/api/printer/test',{method:'POST',timeoutMs:15000}).then(function(){ toast('Test page sent'); })
+    .catch(function(e){ toast(e.message); }).finally(function(){ btn.disabled=false; btn.textContent='Test Print'; });
+}
+function checkInkLevels(){
+  var btn=document.getElementById('checkInkBtn');
+  var box=document.getElementById('inkLevels');
+  btn.disabled=true; btn.textContent='Checking…';
+  api('/api/printer/ink',{method:'POST',timeoutMs:15000}).then(function(d){
+    var ink = d.ink;
+    if (!ink.supported || !ink.markers.length) { box.innerHTML = '<div class="empty">This printer doesn\\'t report ink/toner levels.</div>'; return; }
+    box.innerHTML = '<div class="card">' + ink.markers.map(function(m){
+      var color = m.level <= 15 ? '#ef4444' : (m.level <= 35 ? '#f0b429' : '#22c55e');
+      return '<div style="margin-bottom:10px">' +
+        '<div class="row" style="padding:0 0 4px;border:none"><div class="name">' + m.name + ' (' + m.color + ')</div><div class="name">' + m.level + '%</div></div>' +
+        '<div style="height:10px;border-radius:5px;background:rgba(26,42,108,0.1);overflow:hidden">' +
+        '<div style="width:' + Math.max(0,Math.min(100,m.level)) + '%;height:100%;background:' + color + '"></div></div>' +
+      '</div>';
+    }).join('') + '</div>';
+  }).catch(function(e){ box.innerHTML = '<div class="empty">' + e.message + '</div>'; })
+    .finally(function(){ btn.disabled=false; btn.textContent='🧪 Check Ink / Toner Levels'; });
+}
+
+function renderPrintFile(main){
+  api('/api/printer').then(function(d){
+    var p = d.printer;
+    main.innerHTML =
+      '<div class="card"><div class="row"><div><div class="name">Active Printer</div>' +
+      '<div class="sub">'+(p ? (p.name||p.host)+' — '+p.host+':'+p.port : 'Not configured — set one up in the Printer tab first')+'</div></div></div></div>' +
+      '<div class="section-label">Upload a File to Print</div>' +
+      '<div class="card">' +
+        '<label>File (PDF or image)</label><input id="printFileInput" type="file" accept="application/pdf,image/*" style="margin-bottom:14px">' +
+        '<div class="inline">' +
+          '<div style="flex:1"><label>Copies</label><input id="printCopies" value="1" inputmode="numeric"></div>' +
+          '<div style="flex:1"><label>Color</label>' +
+            '<select id="printColor" style="width:100%;background:#e8eaf0;border:1.5px solid rgba(26,42,108,0.12);border-radius:10px;padding:12px 14px;font-size:15px;font-weight:600;color:#1a2a6c;margin-bottom:14px">' +
+              '<option value="1">Color</option><option value="0">Black &amp; White</option>' +
+            '</select></div>' +
+        '</div>' +
+        '<button id="uploadPrintBtn" onclick="doUploadPrint()"'+(p?'':' disabled')+'>🖨️ Upload &amp; Print</button>' +
+      '</div>' +
+      '<div class="sub">Sent straight to the printer above — no in-app print options (paper size, page range) apply here. Meant for quickly testing that printing works over this connection.</div>';
+  }).catch(function(e){ main.innerHTML='<div class="empty">'+e.message+'</div>'; });
+}
+function doUploadPrint(){
+  var input = document.getElementById('printFileInput');
+  var file = input.files && input.files[0];
+  if (!file) { toast('Choose a file first'); return; }
+  var copies = parseInt(document.getElementById('printCopies').value, 10) || 1;
+  var color = document.getElementById('printColor').value === '1';
+  var btn = document.getElementById('uploadPrintBtn');
+  btn.disabled = true; btn.textContent = 'Uploading…';
+  var reader = new FileReader();
+  reader.onload = function(){
+    var dataUrl = reader.result;
+    var base64 = dataUrl.substring(dataUrl.indexOf(',') + 1);
+    btn.textContent = 'Printing…';
+    api('/api/print', {
+      method: 'POST',
+      timeoutMs: 90000,
+      body: { filename: file.name, mimeType: file.type || 'application/pdf', dataBase64: base64, copies: copies, color: color },
+    }).then(function(){
+      toast('Sent to printer');
+      input.value = '';
+    }).catch(function(e){ toast(e.message); })
+      .finally(function(){ btn.disabled = false; btn.textContent = '🖨️ Upload & Print'; });
+  };
+  reader.onerror = function(){ toast('Could not read file'); btn.disabled = false; btn.textContent = '🖨️ Upload & Print'; };
+  reader.readAsDataURL(file);
+}
 
 function renderEsp32(main){
   api('/api/esp32').then(function(d){
     main.innerHTML =
       '<div class="card"><div class="row"><div><div class="name">Cash Acceptor (ESP32)</div>' +
-      '<div class="sub">'+(d.ip ? d.ip+':8765' : 'Not configured')+'</div></div></div></div>' +
+      '<div class="sub">'+(d.ip ? d.ip+':8765' : 'Not configured')+'</div></div>' +
+      '<button class="mini-btn" id="testEsp32Btn" style="background:#1a2a6c" onclick="doTestEsp32()"'+(d.ip?'':' disabled')+'>Test</button></div></div>' +
+      '<div class="section-label">Scan for Cash Acceptor</div>' +
+      '<div class="card">' +
+        '<button id="scanEsp32Btn" onclick="scanEsp32()">🔍 Scan Network</button>' +
+        '<div id="esp32Results"></div>' +
+      '</div>' +
       '<div class="section-label">Manual Setup</div>' +
       '<div class="card">' +
       '<label>ESP32 IP Address</label><input id="eIp" value="'+(d.ip||'')+'" placeholder="192.168.0.100">' +
@@ -551,25 +1141,224 @@ function saveEsp32(){
   if(!ip){ toast('Enter an IP'); return; }
   api('/api/esp32',{method:'POST',body:{ip:ip}}).then(function(){ toast('Saved'); render(); }).catch(function(e){ toast(e.message); });
 }
+function scanEsp32(){
+  var btn=document.getElementById('scanEsp32Btn');
+  btn.disabled=true; btn.textContent='Scanning…';
+  api('/api/esp32/scan',{method:'POST',timeoutMs:15000}).then(function(d){
+    var box=document.getElementById('esp32Results');
+    if(!d.devices.length){ box.innerHTML='<div class="empty">No cash acceptor found</div>'; return; }
+    var html='';
+    d.devices.forEach(function(ip){
+      html += '<div class="row"><div><div class="name">'+ip+'</div></div>' +
+        '<button class="mini-btn" onclick=\\'selectEsp32("'+ip+'")\\'>Use</button></div>';
+    });
+    box.innerHTML = html;
+  }).catch(function(e){ toast(e.message); }).finally(function(){ btn.disabled=false; btn.textContent='🔍 Scan Network'; });
+}
+function selectEsp32(ip){
+  api('/api/esp32',{method:'POST',body:{ip:ip}}).then(function(){ toast('Cash acceptor saved'); render(); }).catch(function(e){ toast(e.message); });
+}
+function doTestEsp32(){
+  var btn=document.getElementById('testEsp32Btn');
+  btn.disabled=true; btn.textContent='Testing…';
+  api('/api/esp32/test',{method:'POST',timeoutMs:10000}).then(function(d){
+    toast(d.connected ? 'Connected' : 'Connection failed');
+  }).catch(function(e){ toast(e.message); }).finally(function(){ btn.disabled=false; btn.textContent='Test'; });
+}
 
 var camPollTimer = null;
 function renderCamera(main){
+  var host = location.hostname;
+  var camOrigin = 'https://' + host + ':' + CAMERA_TLS_PORT;
   main.innerHTML =
+    '<div class="card" style="padding:10px;background:rgba(240,180,41,0.1);border:1px solid rgba(240,180,41,0.4)">' +
+      '<div class="sub">First time here? The camera/mic feed is a separate secure connection from this page — your ' +
+      'browser needs to trust it once. <a href="' + camOrigin + '" target="_blank" style="color:#1a2a6c;font-weight:700">Tap here</a>, ' +
+      'accept the "not private" warning (expected — it\\'s a local self-signed certificate, never leaves your network), then come back to this tab.</div>' +
+    '</div>' +
     '<div class="card" style="padding:8px">' +
       '<img id="camImg" style="width:100%;border-radius:10px;display:block;background:#111" ' +
         'onerror="document.getElementById(\\'camErr\\').style.display=\\'block\\'" ' +
         'onload="document.getElementById(\\'camErr\\').style.display=\\'none\\'">' +
-      '<div id="camErr" class="empty" style="display:none">Camera feed unavailable — the kiosk may be away from its Home screen, or the camera permission was denied on the tablet.</div>' +
+      '<div id="camErr" class="empty" style="display:none">Camera feed unavailable — trust the camera connection above first, or it may be in use elsewhere on the tablet.</div>' +
     '</div>' +
+    '<div class="inline" style="gap:10px;margin-top:10px">' +
+      '<button id="micBtn" style="flex:1;background:#1e3a8a" onclick="toggleMic()">🎤 Speak to Kiosk</button>' +
+      '<button id="listenBtn" style="flex:1;background:#1e3a8a" onclick="toggleListen()">🎧 Listen to Kiosk</button>' +
+    '</div>' +
+    '<div id="micStatus" class="sub" style="text-align:center;margin-top:4px"></div>' +
     '<div class="section-label" style="margin-top:16px">About</div>' +
-    '<div class="card"><div class="sub">Live view from the tablet\\'s front camera, refreshed automatically about once a second. Only active while the kiosk is idle on its Home screen (paused while an admin is using the Admin screens directly on the tablet).</div></div>';
-  var host = location.hostname;
+    '<div class="card"><div class="sub">Live MJPEG video from the tablet\\'s front camera, always on. Speak into your phone to have it play from the kiosk speaker, or listen in on the kiosk\\'s microphone — only one side at a time.</div></div>';
   var img = document.getElementById('camImg');
-  var poll = function(){
-    img.src = 'http://' + host + ':' + CAMERA_PORT + '/snapshot?t=' + Date.now();
+  var connect = function(){
+    // A fresh query string forces a new connection — the MJPEG stream itself
+    // then keeps pushing frames continuously over that one connection, no
+    // per-frame polling needed.
+    img.src = camOrigin + '/stream?t=' + Date.now();
   };
-  poll();
-  camPollTimer = setInterval(poll, 800);
+  connect();
+  // If the stream connection ever drops (server restart), retry periodically
+  // rather than polling for individual frames.
+  camPollTimer = setInterval(function(){
+    if (document.getElementById('camErr').style.display === 'block') connect();
+  }, 5000);
+}
+
+// ── Speak to kiosk: mic → tablet speaker, via native /speak ──────────────────
+var micActive = false, micProc = null, micStream = null, micCtx = null;
+function toggleMic(){
+  var btn = document.getElementById('micBtn'), st = document.getElementById('micStatus');
+  if (micActive) { stopMic(); btn.textContent = '🎤 Speak to Kiosk'; btn.style.background = '#1e3a8a'; st.textContent = ''; micActive = false; return; }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    alert('Your browser is blocking microphone access on this page. Make sure you loaded this page as https:// (not http://), and that you\\'ve accepted its security warning already (you must, to see this page at all).');
+    return;
+  }
+  if (listenActive) toggleListen();
+  var host = location.hostname;
+  navigator.mediaDevices.getUserMedia({ audio: { sampleRate: 16000, channelCount: 1, echoCancellation: true, noiseSuppression: true } })
+    .then(function(stream){
+      micStream = stream;
+      micCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+      var src = micCtx.createMediaStreamSource(micStream);
+      micProc = micCtx.createScriptProcessor(4096, 1, 1);
+      src.connect(micProc); micProc.connect(micCtx.destination);
+      micProc.onaudioprocess = function(e){
+        if (!micActive) return;
+        var f32 = e.inputBuffer.getChannelData(0);
+        var i16 = new Int16Array(f32.length);
+        for (var i = 0; i < f32.length; i++) i16[i] = Math.max(-32768, Math.min(32767, f32[i] * 32768));
+        fetch('https://' + host + ':' + CAMERA_TLS_PORT + '/speak', {
+          method: 'POST', body: i16.buffer,
+          headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(i16.buffer.byteLength) },
+        }).catch(function(){});
+      };
+      micActive = true;
+      btn.textContent = '🔴 Stop Speaking'; btn.style.background = '#dc2626';
+      st.textContent = 'Mic on — tablet speaker active';
+    })
+    .catch(function(e){ alert('Microphone error: ' + e.message + '\\n\\nAllow microphone access in your browser.'); });
+}
+function stopMic(){
+  try { micProc && micProc.disconnect(); } catch (e) {}
+  try { micStream && micStream.getTracks().forEach(function(t){ t.stop(); }); } catch (e) {}
+  try { micCtx && micCtx.close(); } catch (e) {}
+  micProc = null; micStream = null; micCtx = null;
+}
+window.addEventListener('beforeunload', stopMic);
+
+// ── Listen to kiosk: tablet mic → phone speaker, via native /mic ─────────────
+var listenActive = false, listenReader = null, listenCtx = null, listenNextTime = 0;
+function toggleListen(){
+  var btn = document.getElementById('listenBtn'), st = document.getElementById('micStatus');
+  if (listenActive) { stopListen(); btn.textContent = '🎧 Listen to Kiosk'; btn.style.background = '#1e3a8a'; st.textContent = ''; listenActive = false; return; }
+  if (micActive) toggleMic();
+  var host = location.hostname;
+  listenActive = true;
+  btn.textContent = '🔴 Stop Listening'; btn.style.background = '#dc2626';
+  st.textContent = 'Listening to kiosk mic…';
+  listenCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+  listenNextTime = listenCtx.currentTime;
+  fetch('https://' + host + ':' + CAMERA_TLS_PORT + '/mic').then(function(resp){
+    listenReader = resp.body.getReader();
+    function pump(){
+      if (!listenActive) { try { listenReader.cancel(); } catch (e) {} return; }
+      listenReader.read().then(function(res){
+        if (res.done || !listenActive) return;
+        var chunk = res.value;
+        var i16 = new Int16Array(chunk.buffer, chunk.byteOffset, chunk.byteLength >> 1);
+        var f32 = new Float32Array(i16.length);
+        for (var i = 0; i < i16.length; i++) f32[i] = i16[i] / 32768;
+        var abuf = listenCtx.createBuffer(1, f32.length, 16000);
+        abuf.copyToChannel(f32, 0);
+        var src = listenCtx.createBufferSource();
+        src.buffer = abuf; src.connect(listenCtx.destination);
+        var startAt = Math.max(listenCtx.currentTime, listenNextTime);
+        src.start(startAt);
+        listenNextTime = startAt + abuf.duration;
+        pump();
+      }).catch(function(){});
+    }
+    pump();
+  }).catch(function(e){
+    toast('Listen failed: ' + e.message);
+    stopListen(); listenActive = false;
+    btn.textContent = '🎧 Listen to Kiosk'; btn.style.background = '#1e3a8a'; st.textContent = '';
+  });
+}
+function stopListen(){
+  try { listenReader && listenReader.cancel(); } catch (e) {}
+  try { listenCtx && listenCtx.close(); } catch (e) {}
+  listenReader = null; listenCtx = null;
+}
+window.addEventListener('beforeunload', stopListen);
+
+function renderSurveyTab(main){
+  Promise.all([api('/api/survey'), api('/api/survey/responses')]).then(function(r){
+    var survey = r[0], s = survey.stats, resp = r[1].responses;
+    var html =
+      '<div class="card row" style="border-left:4px solid '+(survey.enabled?'#22c55e':'#9ca3af')+'">' +
+        '<div><div class="name">📝 Post-Print Survey</div>' +
+        '<div class="sub">'+(survey.enabled?'Shown after each print job, before Completed.':'Off — customers go straight to Completed.')+'</div></div>' +
+        '<button class="mini-btn" style="background:'+(survey.enabled?'#ef4444':'#22c55e')+'" onclick="toggleSurvey('+(!survey.enabled)+')">'+(survey.enabled?'Turn Off':'Turn On')+'</button>' +
+      '</div>' +
+      '<div class="section-label">Question Wording</div>' +
+      '<div class="card">' +
+        QUESTION_FIELDS.map(function(f){
+          return '<label>'+f.label+'</label><input id="q_'+f.key+'" value="'+(survey.questions[f.key]||'').replace(/"/g,'&quot;')+'">';
+        }).join('') +
+      '</div>' +
+      '<div class="inline" style="gap:10px">' +
+        '<button style="flex:1" onclick="saveQuestions()">Save Wording</button>' +
+        '<button style="flex:1;background:#6b7a99" onclick="resetQuestions()">Reset to Default</button>' +
+      '</div>' +
+      '<div class="card row" style="border-left:4px solid '+(survey.rewardEnabled?'#22c55e':'#9ca3af')+'">' +
+        '<div><div class="name">🎟️ Reward Voucher</div>' +
+        '<div class="sub">'+(survey.rewardEnabled?'Customers get a voucher for completing the survey.':'Off — survey runs without a reward voucher.')+'</div></div>' +
+        '<button class="mini-btn" style="background:'+(survey.rewardEnabled?'#ef4444':'#22c55e')+'" onclick="toggleReward('+(!survey.rewardEnabled)+')">'+(survey.rewardEnabled?'Turn Off':'Turn On')+'</button>' +
+      '</div>' +
+      '<div class="card"'+(survey.rewardEnabled?'':' style="opacity:.5"')+'><div class="row"><div><div class="name">Reward Voucher Settings</div>' +
+        '<div class="sub">Amount and expiry given per response</div></div></div>' +
+        '<label>Amount (₱)</label><input id="rewardAmt" value="'+survey.rewardAmount+'" inputmode="decimal"'+(survey.rewardEnabled?'':' disabled')+'>' +
+        '<label>Expires after (days, 0 = never)</label><input id="rewardDays" value="'+survey.rewardExpiryDays+'" inputmode="numeric"'+(survey.rewardEnabled?'':' disabled')+'>' +
+        '<button onclick="saveSurveyReward()"'+(survey.rewardEnabled?'':' disabled')+'>Save Reward Settings</button></div>' +
+      '<button id="printReportBtn" onclick="doPrintReport()">🖨️ Print Daily Report</button>';
+    if (s.total > 0) {
+      html += '<div class="stats-row" style="margin-top:12px">' +
+        '<div class="stat"><div class="val">'+s.avgSpeed.toFixed(1)+'</div><div class="lbl">Avg Speed</div></div>' +
+        '<div class="stat"><div class="val">'+s.avgQuality.toFixed(1)+'</div><div class="lbl">Avg Quality</div></div>' +
+        '<div class="stat"><div class="val">'+s.avgEase.toFixed(1)+'</div><div class="lbl">Avg Ease</div></div>' +
+        '<div class="stat"><div class="val">'+s.wouldReturnPct.toFixed(0)+'%</div><div class="lbl">Would Return</div></div>' +
+      '</div>';
+    }
+    if (s.reliabilityBreakdown.length) {
+      html += '<div class="section-label">Machine Reliability Breakdown</div><div class="card">';
+      s.reliabilityBreakdown.forEach(function(b){
+        html += '<div class="row"><div class="name">'+b.reliability+'</div><div>'+b.count+'</div></div>';
+      });
+      html += '</div>';
+    }
+    html += '<div class="section-label">All Responses ('+resp.length+')</div>';
+    if (!resp.length) { html += '<div class="empty">No survey responses yet</div>'; }
+    else {
+      html += '<div class="card">';
+      resp.forEach(function(r){
+        html += '<div class="row"><div><div class="name">'+fmtDateTime(r.createdAt)+'</div>' +
+          '<div class="sub">Speed '+r.speedRating+'★ · Quality '+r.printQualityRating+'★ · Ease '+r.easeOfUseRating+'★ · '+r.paymentMethod+' · '+r.reliability+' · '+r.recommend +
+          (r.comment ? ' · "'+r.comment+'"' : '') + '</div></div>' +
+          (r.voucherCode ? '<span class="badge">'+r.voucherCode+'</span>' : '') +
+        '</div>';
+      });
+      html += '</div>';
+    }
+    main.innerHTML = html;
+  }).catch(function(e){ main.innerHTML='<div class="empty">'+e.message+'</div>'; });
+}
+function doPrintReport(){
+  var btn=document.getElementById('printReportBtn');
+  btn.disabled=true; btn.textContent='Printing…';
+  api('/api/survey/print',{method:'POST',timeoutMs:20000}).then(function(){
+    toast('Report sent to kiosk printer');
+  }).catch(function(e){ toast(e.message); }).finally(function(){ btn.disabled=false; btn.textContent='🖨️ Print Daily Report'; });
 }
 
 if (TOKEN) { showApp(); }

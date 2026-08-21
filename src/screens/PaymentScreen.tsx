@@ -1,17 +1,18 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet, SafeAreaView,
-  TextInput, ScrollView, Alert, ActivityIndicator
+  TextInput, ScrollView, Alert, ActivityIndicator, Animated,
 } from 'react-native';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RootStackParamList, AppState } from '../types';
 import {
   saveTransaction, createVoucher, validateVoucher, redeemVoucher,
-  getSubscriptionInfo, deductSubscriptionCopies,
+  getSubscriptionInfo, deductSubscriptionCopies, getSetting,
 } from '../database';
 import {
   connectToESP32, enableAcceptors, disableAcceptors,
-  getPaymentBalance, resetPaymentBalance,
+  getPaymentBalance, resetPaymentBalance, onConnectionChange,
+  setPaymentSessionActive,
 } from '../bluetooth/ESP32Service';
 import { startGCashListener, stopGCashListener } from '../gcash/GCashSMSService';
 import { T, shadow, common } from '../theme';
@@ -39,6 +40,11 @@ export default function PaymentScreen({ navigation, appState, updateAppState }: 
   const [gcashReceived, setGcashReceived] = useState(0);
   const [gcashRef, setGcashRef] = useState('');
   const balanceCheckInterval = useRef<ReturnType<typeof setInterval> | null>(null);
+  const autoStartedCashRef = useRef(false);
+  const billAnim = useRef(new Animated.Value(0)).current;
+  const coinAnim = useRef(new Animated.Value(0)).current;
+  const [freePrintEnabled, setFreePrintEnabled] = useState(false);
+  const [isFreePrint, setIsFreePrint]           = useState(false);
 
   const totalAmount = appState.estimatedPrice;
   const remainingAmount = Math.max(0, totalAmount - appliedVoucher - cashInserted);
@@ -96,10 +102,27 @@ export default function PaymentScreen({ navigation, appState, updateAppState }: 
       });
     }
     connectToESP32().then(setEsp32Connected);
+    // Keep esp32Connected live for the whole screen, not just the initial
+    // connect — a WiFi hiccup mid-payment drops+reconnects the WebSocket
+    // (ESP32Service already re-sends "enable" on reconnect so the physical
+    // acceptor doesn't stay silently off), and this lets the UI show that
+    // it happened instead of leaving the customer staring at a dead
+    // acceptor with no explanation.
+    const connSub = onConnectionChange(setEsp32Connected);
+    // The background auto-detect loop (readinessCheck.ts) pings the ESP32
+    // every 30s by opening its OWN separate WebSocket — the ESP32's client
+    // log showed two simultaneous connections ("Client 0"/"Client 1") and
+    // its relay logic seems to react badly to that, disabling the acceptor
+    // mid-payment. Tell it to leave the ESP32 alone for as long as this
+    // screen is open — see [[project-esp32-relay-off-early]] in memory.
+    setPaymentSessionActive(true);
+    getSetting('free_print_enabled', '0').then(v => setFreePrintEnabled(v === '1')).catch(() => {});
     return () => {
       if (balanceCheckInterval.current) clearInterval(balanceCheckInterval.current);
       disableAcceptors();
       stopGCashListener();
+      connSub.remove();
+      setPaymentSessionActive(false);
     };
   }, []);
 
@@ -114,7 +137,7 @@ export default function PaymentScreen({ navigation, appState, updateAppState }: 
         setWaitingGCash(false);
         const change = amount - needed;
         if (change > 0) {
-          createVoucher(change).then(v => {
+          createVoucher(change, undefined, 'change').then(v => {
             setVoucherCode(v.code);
             setVoucherAmount(change);
           });
@@ -143,7 +166,7 @@ export default function PaymentScreen({ navigation, appState, updateAppState }: 
         disableAcceptors();
         const change = balance - amountNeeded;
         if (change > 0) {
-          const v = await createVoucher(change);
+          const v = await createVoucher(change, undefined, 'change');
           setVoucherCode(v.code);
           setVoucherAmount(change);
         }
@@ -163,6 +186,48 @@ export default function PaymentScreen({ navigation, appState, updateAppState }: 
     setInsertingCash(false);
     setCashInserted(0);
   };
+
+  // Admin-only testing bypass (Admin → Overview → Free Print Mode) — skips
+  // payment entirely so the coin acceptor/GCash flow can still be exercised
+  // separately without needing real money each time.
+  const handleFreePrint = () => {
+    cancelCashInsertion();
+    setIsFreePrint(true);
+    setPaymentComplete(true);
+  };
+
+  // Auto-enable the cash acceptor the moment this screen is ready — no
+  // "Insert Cash/Coins" button to tap first. Guarded to fire once; Cancel
+  // still offers a manual "Resume" button as an escape hatch.
+  useEffect(() => {
+    if (esp32Connected && !autoStartedCashRef.current && !paymentComplete) {
+      autoStartedCashRef.current = true;
+      startCashInsertion();
+    }
+  }, [esp32Connected]);
+
+  // Looping bill/coin insertion animation while the acceptor is listening
+  useEffect(() => {
+    if (!insertingCash) return;
+    const billLoop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(billAnim, { toValue: 1, duration: 850, useNativeDriver: true }),
+        Animated.timing(billAnim, { toValue: 0, duration: 0, useNativeDriver: true }),
+        Animated.delay(250),
+      ])
+    );
+    const coinLoop = Animated.loop(
+      Animated.sequence([
+        Animated.delay(500),
+        Animated.timing(coinAnim, { toValue: 1, duration: 650, useNativeDriver: true }),
+        Animated.timing(coinAnim, { toValue: 0, duration: 0, useNativeDriver: true }),
+        Animated.delay(500),
+      ])
+    );
+    billLoop.start();
+    coinLoop.start();
+    return () => { billLoop.stop(); coinLoop.stop(); };
+  }, [insertingCash]);
 
   const handleApplyVoucher = async () => {
     setVoucherError('');
@@ -188,12 +253,17 @@ export default function PaymentScreen({ navigation, appState, updateAppState }: 
         bwPages: appState.printOptions.color ? 0 : appState.printOptions.copies,
         paperSize: 'A4',
         copies: appState.printOptions.copies,
-        totalAmount,
-        paymentMethod: appliedVoucher >= totalAmount ? 'voucher' : 'cash',
+        totalAmount: isFreePrint ? 0 : totalAmount,
+        paymentMethod: isFreePrint ? 'free' : (appliedVoucher >= totalAmount ? 'voucher' : 'cash'),
         paymentStatus: 'completed',
         files: JSON.stringify(appState.selectedFiles.map(f => f.name)),
       });
-      updateAppState({ transactionId: txId, voucherCode: voucherCode || undefined, voucherAmount: voucherAmount || undefined });
+      updateAppState({
+        transactionId: txId,
+        voucherCode: voucherCode || undefined,
+        voucherAmount: voucherAmount || undefined,
+        voucherSource: voucherCode ? 'change' : undefined,
+      });
       if (appState.photo2x2Html) {
         navigation.navigate('Photo2x2Print');
       } else {
@@ -205,6 +275,20 @@ export default function PaymentScreen({ navigation, appState, updateAppState }: 
       setProcessing(false);
     }
   };
+
+  // Auto-start printing the moment payment is fully received — no manual
+  // "Start Printing" tap needed; the paid state just shows a status indicator.
+  // Exception: if change was given as a voucher, the customer needs real time
+  // to actually read/note the code before it disappears — hold this screen
+  // for at least 8s in that case. No change → proceed immediately as before.
+  useEffect(() => {
+    if (!paymentComplete) return;
+    if (voucherCode && voucherAmount > 0) {
+      const t = setTimeout(handleStartPrinting, 8000);
+      return () => clearTimeout(t);
+    }
+    handleStartPrinting();
+  }, [paymentComplete]);
 
   const progressPct = totalAmount > 0
     ? Math.min(100, Math.round(((cashInserted + appliedVoucher) / totalAmount) * 100))
@@ -292,11 +376,17 @@ export default function PaymentScreen({ navigation, appState, updateAppState }: 
               >
                 <Text style={[styles.tabText, paymentMethod === 'cash' && styles.tabTextActive]}>💵 Bills / Coins</Text>
               </TouchableOpacity>
-              {/* GCash temporarily offline — unclickable until re-enabled */}
               <View style={[styles.tab, styles.tabDisabled]}>
-                <Text style={[styles.tabText, styles.tabTextDisabled]}>📱 GCash (Offline)</Text>
+                <Text style={[styles.tabText, styles.tabTextDisabled]}>📱 GCash</Text>
+                <Text style={styles.tabOfflineTag}>Offline</Text>
               </View>
             </View>
+
+            {freePrintEnabled && !paymentComplete && (
+              <TouchableOpacity style={styles.freePrintBtn} onPress={handleFreePrint} activeOpacity={0.85}>
+                <Text style={styles.freePrintBtnText}>🆓 Free Print (Testing Mode)</Text>
+              </TouchableOpacity>
+            )}
 
             {/* Voucher */}
             <View style={styles.voucherSection}>
@@ -329,10 +419,27 @@ export default function PaymentScreen({ navigation, appState, updateAppState }: 
               <View style={styles.cashSection}>
                 {insertingCash ? (
                   <View style={styles.insertingView}>
+                    {!esp32Connected && (
+                      <Text style={styles.reconnectingTxt}>⚠️ Reconnecting to cash acceptor…</Text>
+                    )}
                     <Text style={styles.remainingTxt}>
                       Still needed: <Text style={styles.remainingAmt}>₱{remainingAmount.toFixed(2)}</Text>
                     </Text>
                     <Text style={styles.insertedTxt}>Inserted: ₱{cashInserted.toFixed(2)}</Text>
+
+                    {/* Bill/coin insertion animation */}
+                    <View style={styles.acceptorAnim}>
+                      <View style={styles.acceptorSlotBar} />
+                      <Animated.Text style={[styles.acceptorBill, {
+                        opacity: billAnim.interpolate({ inputRange: [0, 0.12, 0.8, 1], outputRange: [0, 1, 1, 0] }),
+                        transform: [{ translateX: billAnim.interpolate({ inputRange: [0, 1], outputRange: [-60, 4] }) }],
+                      }]}>💵</Animated.Text>
+                      <Animated.Text style={[styles.acceptorCoin, {
+                        opacity: coinAnim.interpolate({ inputRange: [0, 0.12, 0.8, 1], outputRange: [0, 1, 1, 0] }),
+                        transform: [{ translateY: coinAnim.interpolate({ inputRange: [0, 1], outputRange: [-36, 4] }) }],
+                      }]}>🪙</Animated.Text>
+                    </View>
+
                     <View style={styles.progressBg}>
                       <View style={[styles.progressFill, { width: `${progressPct}%` }]} />
                     </View>
@@ -341,13 +448,14 @@ export default function PaymentScreen({ navigation, appState, updateAppState }: 
                       <Text style={styles.cancelCashTxt}>Cancel</Text>
                     </TouchableOpacity>
                   </View>
+                ) : !esp32Connected ? (
+                  <View style={styles.insertingView}>
+                    <ActivityIndicator color={T.navy} />
+                    <Text style={styles.hintTxt}>Connecting to cash acceptor…</Text>
+                  </View>
                 ) : (
-                  <TouchableOpacity
-                    style={[styles.insertBtn, !esp32Connected && styles.insertBtnDisabled]}
-                    onPress={startCashInsertion}
-                    disabled={!esp32Connected}
-                  >
-                    <Text style={styles.insertBtnTxt}>💵 Insert Cash/Coins</Text>
+                  <TouchableOpacity style={styles.insertBtn} onPress={startCashInsertion}>
+                    <Text style={styles.insertBtnTxt}>💵 Resume Accepting Cash</Text>
                   </TouchableOpacity>
                 )}
               </View>
@@ -383,10 +491,10 @@ export default function PaymentScreen({ navigation, appState, updateAppState }: 
             {paymentComplete && (
               <View style={styles.paidSection}>
                 <Text style={styles.paidIcon}>✅</Text>
-                <Text style={styles.paidTitle}>Payment Received!</Text>
+                <Text style={styles.paidTitle}>{isFreePrint ? 'Free Print!' : 'Payment Received!'}</Text>
                 <View style={styles.paidRow}>
                   <Text style={styles.paidLbl}>Amount Paid:</Text>
-                  <Text style={styles.paidVal}>₱{(cashInserted + appliedVoucher).toFixed(2)}</Text>
+                  <Text style={styles.paidVal}>{isFreePrint ? '🆓 FREE' : `₱${(cashInserted + appliedVoucher).toFixed(2)}`}</Text>
                 </View>
                 {voucherCode && voucherAmount > 0 && (
                   <View style={styles.changeVoucher}>
@@ -396,16 +504,14 @@ export default function PaymentScreen({ navigation, appState, updateAppState }: 
                     <Text style={styles.changeWarn}>⚠️ Save this code for your next print!</Text>
                   </View>
                 )}
-                <TouchableOpacity
-                  style={styles.printBtn}
-                  onPress={handleStartPrinting}
-                  disabled={processing}
-                >
-                  {processing
-                    ? <ActivityIndicator color="#fff" />
-                    : <Text style={styles.printBtnTxt}>🖨️ Start Printing</Text>
-                  }
-                </TouchableOpacity>
+                {(!voucherCode || voucherAmount <= 0 || processing) && (
+                  <View style={styles.printBtn}>
+                    <ActivityIndicator color="#fff" />
+                    <Text style={[styles.printBtnTxt, { fontSize: 15, marginLeft: 10 }]}>
+                      {processing ? 'Printing…' : 'Preparing to print…'}
+                    </Text>
+                  </View>
+                )}
               </View>
             )}
           </ScrollView>
@@ -518,6 +624,17 @@ const styles = StyleSheet.create({
   tabTextActive: { color: '#fff' },
   tabDisabled: { opacity: 0.5 },
   tabTextDisabled: { color: T.muted },
+  tabOfflineTag: { fontSize: 10, fontWeight: '800', color: T.danger, letterSpacing: 0.5, textTransform: 'uppercase' },
+  freePrintBtn: {
+    backgroundColor: 'rgba(240,180,41,0.12)',
+    borderRadius: 8,
+    borderWidth: 1.5,
+    borderColor: T.gold,
+    borderStyle: 'dashed',
+    paddingVertical: 8,
+    alignItems: 'center',
+  },
+  freePrintBtnText: { fontSize: 12, fontWeight: '700', color: T.navy },
   secLabel: {
     fontSize: 9,
     fontWeight: '700',
@@ -557,6 +674,11 @@ const styles = StyleSheet.create({
   insertBtnDisabled: { backgroundColor: '#ccc' },
   insertBtnTxt: { color: '#fff', fontSize: 15, fontWeight: '700' },
   insertingView: { gap: 10 },
+  acceptorAnim: { width: '100%', height: 56, alignItems: 'center', justifyContent: 'center', position: 'relative' },
+  acceptorSlotBar: { width: '70%', height: 6, borderRadius: 3, backgroundColor: 'rgba(26,42,108,0.15)' },
+  acceptorBill: { position: 'absolute', fontSize: 26, left: '50%', marginLeft: -14, top: 6 },
+  acceptorCoin: { position: 'absolute', fontSize: 20, left: '60%', marginLeft: -10, top: 2 },
+  reconnectingTxt: { fontSize: 12, color: T.danger, fontWeight: '700' },
   remainingTxt: { fontSize: 14, color: T.navy },
   remainingAmt: { fontWeight: '800', color: T.navy, fontSize: 18 },
   insertedTxt: { fontSize: 13, color: T.success, fontWeight: '600' },
@@ -629,6 +751,8 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     paddingHorizontal: 32,
     alignItems: 'center',
+    flexDirection: 'row',
+    justifyContent: 'center',
     width: '100%',
   },
   printBtnTxt: { color: '#fff', fontSize: 20, fontWeight: '700' },

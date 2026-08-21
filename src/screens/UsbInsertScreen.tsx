@@ -35,7 +35,11 @@ export default function UsbInsertScreen({ navigation }: Props) {
       if (!cancelled) {
         setStatus('detected');
         setTimeout(() => {
-          if (!cancelled) navigation.navigate('FileSelection', { source: 'local' });
+          // replace (not navigate) so this screen leaves the stack — otherwise its
+          // background poll/listener keeps firing after we've moved on, and going
+          // Back from FileSelection just bounces straight back here and re-forwards,
+          // forcing the user to "pick a file" again with no way to actually go back.
+          if (!cancelled) navigation.replace('FileSelection', { source: 'local' });
         }, 600);
       }
     };
@@ -123,6 +127,14 @@ export default function UsbInsertScreen({ navigation }: Props) {
           </Animated.View>
 
           {subText ? <Text style={styles.sub}>{subText}</Text> : null}
+
+          {status === 'waiting' && (
+            <View style={styles.reminderBadge}>
+              <Text style={styles.reminderText}>
+                📄 Only PDF files are accepted — please convert your files to PDF first.
+              </Text>
+            </View>
+          )}
 
           {/* Waiting indicator dots */}
           {status === 'waiting' && (
@@ -240,5 +252,22 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: '800',
     color: '#16a34a',
+  },
+
+  reminderBadge: {
+    backgroundColor: 'rgba(240,180,41,0.14)',
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: 'rgba(240,180,41,0.4)',
+    paddingHorizontal: 18,
+    paddingVertical: 10,
+    maxWidth: 360,
+  },
+  reminderText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    color: T.navyDark,
+    textAlign: 'center',
+    lineHeight: 18,
   },
 });

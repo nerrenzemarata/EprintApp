@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet, SafeAreaView,
   ScrollView, Image, ActivityIndicator,
@@ -7,6 +7,8 @@ import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RouteProp } from '@react-navigation/native';
 import { RootStackParamList, AppState } from '../types';
 import { T, shadow } from '../theme';
+import { getSetting } from '../database';
+import { PHOTO2X2_PACKAGES, photo2x2PriceKey, Photo2x2Package } from '../services/photo2x2Packages';
 
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'Photo2x2Packages'>;
@@ -15,36 +17,19 @@ type Props = {
   updateAppState: (updates: Partial<AppState>) => void;
 };
 
-const PACKAGES = [
-  { id: 'A', label: 'SET A', desc: '1×1 (8pcs) + 2×2 (2pcs)', price: 40 },
-  { id: 'B', label: 'SET B', desc: '1×1 (4pcs) + 2×2 (3pcs)', price: 30 },
-  { id: 'C', label: 'SET C', desc: '1×1 (8pcs) + 2×2 (6pcs)', price: 55 },
-  { id: 'D', label: 'SET D', desc: '2×2 (8pcs)', price: 40 },
-  { id: 'E', label: 'SET E', desc: 'Passport (5pcs)', price: 30 },
-  { id: 'F', label: 'SET F', desc: '1×1 (4pcs) + 2×2 (3pcs) + Passport (5pcs)', price: 70 },
-];
-
-// Groups per package — size: sm=1×1, md=2×2, lg=passport
-const PACKAGE_GROUPS: Record<string, Array<{ size: 'sm' | 'md' | 'lg'; count: number }>> = {
-  A: [{ size: 'sm', count: 8 }, { size: 'md', count: 2 }],
-  B: [{ size: 'sm', count: 4 }, { size: 'md', count: 3 }],
-  C: [{ size: 'sm', count: 8 }, { size: 'md', count: 6 }],
-  D: [{ size: 'md', count: 8 }],
-  E: [{ size: 'lg', count: 5 }],
-  F: [{ size: 'sm', count: 4 }, { size: 'md', count: 3 }, { size: 'lg', count: 5 }],
-};
+type PricedPackage = Photo2x2Package & { priceBw: number; priceColor: number };
 
 // ── A4 paper preview ──────────────────────────────────────────────────────────
 
-function A4Preview({ packageId, photoUri, isColor }: {
-  packageId: string;
+function A4Preview({ groups, photoUri, isColor }: {
+  groups: Array<{ size: 'sm' | 'md' | 'lg'; count: number }>;
   photoUri: string;
   isColor: boolean;
 }) {
   const [paperWidth, setPaperWidth] = useState(0);
   const [imagesLoaded, setImagesLoaded] = useState(0);
 
-  const groupsData  = PACKAGE_GROUPS[packageId] ?? [];
+  const groupsData  = groups;
   const totalImages = groupsData.reduce((s, g) => s + g.count, 0);
   const isReady     = paperWidth > 0 && imagesLoaded >= totalImages;
 
@@ -90,11 +75,10 @@ function A4Preview({ packageId, photoUri, isColor }: {
                   <View key={i} style={[a4Styles.cell, { width: d.w, height: d.h }]}>
                     <Image
                       source={{ uri: photoUri }}
-                      style={a4Styles.cellImg}
+                      style={[a4Styles.cellImg, !isColor && ({ filter: [{ grayscale: 1 }] } as any)]}
                       resizeMode="cover"
                       onLoad={() => setImagesLoaded(n => n + 1)}
                     />
-                    {!isColor && <View style={a4Styles.bwOverlay} />}
                   </View>
                 );
               })}
@@ -149,11 +133,6 @@ const a4Styles = StyleSheet.create({
     height: '100%',
     transform: [{ scaleX: -1 }], // un-mirror selfie
   },
-  bwOverlay: {
-    ...StyleSheet.absoluteFill,
-    backgroundColor: 'rgba(0,0,0,0)',
-    // We use opacity on the parent instead
-  },
   loadingOverlay: {
     ...StyleSheet.absoluteFill,
     alignItems: 'center',
@@ -171,26 +150,17 @@ const a4Styles = StyleSheet.create({
 
 // ── HTML builder ──────────────────────────────────────────────────────────────
 
-function buildPrintHtml(setId: string, base64: string, mimeType: string, isColor: boolean): string {
+const SIZE_CLASS: Record<'sm' | 'md' | 'lg', string> = { sm: 'p11', md: 'p22', lg: 'ppp' };
+
+function buildPrintHtml(pkg: PricedPackage, base64: string, mimeType: string, isColor: boolean): string {
   const dataUri = `data:${mimeType};base64,${base64}`;
   const img = (cls: string) => `<div class="${cls}"><img src="${dataUri}"></div>`;
   const divider = `<div class="divider"></div>`;
   const repeat = (cls: string, n: number) => Array.from({ length: n }).map(() => img(cls)).join('\n');
 
-  let cells = '';
-  switch (setId) {
-    case 'A': cells = repeat('p11', 8) + '\n' + divider + '\n' + repeat('p22', 2); break;
-    case 'B': cells = repeat('p11', 4) + '\n' + divider + '\n' + repeat('p22', 3); break;
-    case 'C': cells = repeat('p11', 8) + '\n' + divider + '\n' + repeat('p22', 6); break;
-    case 'D': cells = repeat('p22', 8); break;
-    case 'E': cells = repeat('ppp', 5); break;
-    case 'F':
-      cells = repeat('p11', 4) + '\n' + divider + '\n' +
-              repeat('p22', 3) + '\n' + divider + '\n' +
-              repeat('ppp', 5);
-      break;
-    default:  cells = repeat('p22', 8);
-  }
+  const cells = pkg.groups
+    .map(g => repeat(SIZE_CLASS[g.size], g.count))
+    .join(`\n${divider}\n`);
 
   const bwStyle = isColor ? '' : 'filter: grayscale(100%);';
 
@@ -213,7 +183,7 @@ function buildPrintHtml(setId: string, base64: string, mimeType: string, isColor
 </style>
 </head>
 <body>
-<div class="title">E-PRINT Photo — SET ${setId}${isColor ? '' : ' (B&amp;W)'}</div>
+<div class="title">E-PRINT Photo — ${pkg.label}${isColor ? '' : ' (B&amp;W)'}</div>
 <div class="sheet">
 ${cells}
 </div>
@@ -228,13 +198,30 @@ export default function Photo2x2PackagesScreen({ navigation, route, appState, up
   const { photoBase64, mimeType } = route.params;
   const [selectedId, setSelectedId] = useState('A');
   const [isColor, setIsColor]       = useState(true);
+  const [packages, setPackages]     = useState<PricedPackage[]>(
+    PHOTO2X2_PACKAGES.map(p => ({ ...p, priceBw: p.defaultPriceBw, priceColor: p.defaultPriceColor }))
+  );
 
-  const selectedPkg = PACKAGES.find(p => p.id === selectedId) ?? PACKAGES[0];
+  useEffect(() => {
+    Promise.all(PHOTO2X2_PACKAGES.flatMap(p => [
+      getSetting(photo2x2PriceKey(p.id, 'bw'), String(p.defaultPriceBw)),
+      getSetting(photo2x2PriceKey(p.id, 'color'), String(p.defaultPriceColor)),
+    ])).then(values => {
+      setPackages(PHOTO2X2_PACKAGES.map((p, i) => ({
+        ...p,
+        priceBw:    parseFloat(values[i * 2])     || p.defaultPriceBw,
+        priceColor: parseFloat(values[i * 2 + 1]) || p.defaultPriceColor,
+      })));
+    }).catch(() => {});
+  }, []);
+
+  const selectedPkg = packages.find(p => p.id === selectedId) ?? packages[0];
+  const currentPrice = isColor ? selectedPkg.priceColor : selectedPkg.priceBw;
   const photoUri    = `data:${mimeType};base64,${photoBase64}`;
 
   const handleProceed = () => {
-    const html = buildPrintHtml(selectedId, photoBase64, mimeType, isColor);
-    updateAppState({ estimatedPrice: selectedPkg.price, photo2x2Html: html });
+    const html = buildPrintHtml(selectedPkg, photoBase64, mimeType, isColor);
+    updateAppState({ estimatedPrice: currentPrice, photo2x2Html: html, photo2x2Color: isColor });
     navigation.navigate('Payment');
   };
 
@@ -266,7 +253,7 @@ export default function Photo2x2PackagesScreen({ navigation, route, appState, up
               contentContainerStyle={styles.previewAreaContent}
               showsVerticalScrollIndicator={false}
             >
-              <A4Preview packageId={selectedId} photoUri={photoUri} isColor={isColor} />
+              <A4Preview groups={selectedPkg.groups} photoUri={photoUri} isColor={isColor} />
             </ScrollView>
 
             {/* Package label under preview */}
@@ -287,7 +274,7 @@ export default function Photo2x2PackagesScreen({ navigation, route, appState, up
             {/* Package list */}
             <View style={styles.section}>
               <Text style={styles.secLbl}>CHOOSE PACKAGE</Text>
-              {PACKAGES.map(pkg => (
+              {packages.map(pkg => (
                 <TouchableOpacity
                   key={pkg.id}
                   style={[styles.pkgRow, pkg.id === selectedId && styles.pkgRowActive]}
@@ -303,7 +290,7 @@ export default function Photo2x2PackagesScreen({ navigation, route, appState, up
                     </Text>
                   </View>
                   <Text style={[styles.pkgPrice, pkg.id === selectedId && styles.pkgPriceActive]}>
-                    ₱{pkg.price}
+                    ₱{isColor ? pkg.priceColor : pkg.priceBw}
                   </Text>
                 </TouchableOpacity>
               ))}
@@ -331,7 +318,7 @@ export default function Photo2x2PackagesScreen({ navigation, route, appState, up
             {/* Price */}
             <View style={styles.priceBox}>
               <Text style={styles.priceLbl}>Total Amount</Text>
-              <Text style={styles.priceVal}>₱{selectedPkg.price}</Text>
+              <Text style={styles.priceVal}>₱{currentPrice}</Text>
             </View>
 
             {/* Actions */}

@@ -11,7 +11,7 @@ import { T, shadow } from '../theme';
 import HexBackground from '../components/HexBackground';
 import StepBar from '../components/StepBar';
 import { getPrinterConfig } from '../services/printerConfig';
-import { createVoucher, setSetting } from '../database';
+import { createVoucher, setSetting, getSetting } from '../database';
 import { alertPrinterJam, alertOutOfPaper } from '../services/smsAlerts';
 
 type Props = {
@@ -33,6 +33,7 @@ export default function PrintingScreen({ navigation, appState }: Props) {
   const [phase, setPhase]     = useState<'checking' | 'printing' | 'done' | 'error' | 'jam'>('checking');
   const [errorMsg, setErrorMsg] = useState('');
   const [displayPct, setDisplayPct] = useState(0);
+  const [printedCopies, setPrintedCopies] = useState(0);
   const [refundVoucher, setRefundVoucher] = useState('');
   const [problemType, setProblemType] = useState<'jam' | 'paper'>('jam');
 
@@ -77,6 +78,13 @@ export default function PrintingScreen({ navigation, appState }: Props) {
     return () => progressAnim.removeListener(id);
   }, []);
 
+  // Real per-copy progress from the native print job — each event means a
+  // copy has actually finished sending to the printer, not a timed estimate.
+  useEffect(() => {
+    const sub = UsbPrinter.onPrintProgress(e => setPrintedCopies(e.copy));
+    return () => sub.remove();
+  }, []);
+
   // Animate to 85% while printing
   useEffect(() => {
     if (phase !== 'printing') return;
@@ -87,15 +95,17 @@ export default function PrintingScreen({ navigation, appState }: Props) {
     }).start();
   }, [phase]);
 
-  // When done: rush to 100% then navigate
+  // When done: rush to 100% then navigate — to the survey if it's enabled,
+  // straight to Completed otherwise.
   useEffect(() => {
     if (phase !== 'done') return;
     Animated.timing(progressAnim, {
       toValue: 100,
       duration: 600,
       useNativeDriver: false,
-    }).start(() => {
-      navigation.navigate('Completed');
+    }).start(async () => {
+      const surveyEnabled = (await getSetting('survey_enabled', '1').catch(() => '1')) !== '0';
+      navigation.navigate(surveyEnabled ? 'Survey' : 'Completed');
     });
   }, [phase]);
 
@@ -103,6 +113,7 @@ export default function PrintingScreen({ navigation, appState }: Props) {
 
   const doPrint = async () => {
     setPhase('checking');
+    setPrintedCopies(0);
     const files = appState.selectedFiles;
     if (files.length === 0) { navigation.goBack(); return; }
 
@@ -157,7 +168,7 @@ export default function PrintingScreen({ navigation, appState }: Props) {
       // money isn't automatically accounted for, not see a false success.
       try {
         await setSetting('system_enabled', '0');
-        const voucher = await createVoucher(appState.estimatedPrice);
+        const voucher = await createVoucher(appState.estimatedPrice, undefined, 'refund');
         setRefundVoucher(voucher.code);
         setProblemType(jammed ? 'jam' : 'paper');
         setPhase('jam');
@@ -179,6 +190,7 @@ export default function PrintingScreen({ navigation, appState }: Props) {
     }
 
     await new Promise(r => setTimeout(r, 3000));
+    setPrintedCopies(appState.printOptions.copies);
     setPhase('done');
 
     for (const f of files) {
@@ -311,7 +323,9 @@ export default function PrintingScreen({ navigation, appState }: Props) {
                   <Text style={{ fontSize: 16 }}>📄</Text>
                   <Text style={styles.prFname} numberOfLines={1}>{file.name}</Text>
                   <Text style={styles.prFileCount}>
-                    {appState.printOptions.copies} {appState.printOptions.copies === 1 ? 'Copy' : 'Copies'}
+                    {appState.printOptions.copies > 1
+                      ? `${printedCopies} of ${appState.printOptions.copies} Copies Printed`
+                      : `${appState.printOptions.copies} Copy`}
                   </Text>
                 </View>
               )}

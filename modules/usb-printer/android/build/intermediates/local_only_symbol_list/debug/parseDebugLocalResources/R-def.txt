@@ -1,4 +1,0 @@
-R_DEF: Internal format may change without notice
-local
-string print_auto_click_description
-xml print_auto_click

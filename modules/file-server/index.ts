@@ -68,9 +68,49 @@ export const FileServer = {
     return FileServerNative.getLocalIp();
   },
 
+  /**
+   * Returns the tablet's Tailscale IP (100.x.x.x) if the Tailscale app is
+   * installed and connected, else "0.0.0.0". Reachable from anywhere with
+   * internet (e.g. cellular data), not just the same WiFi/hotspot.
+   */
+  getTailscaleIp(): Promise<string> {
+    return FileServerNative.getTailscaleIp();
+  },
+
+  /**
+   * Keeps the printer/ESP32 (local LAN) traffic going out over WiFi even
+   * while an always-on VPN like Tailscale is connected — otherwise the VPN's
+   * catch-all default route swallows those connections and they time out.
+   * Call once at boot; safe to call more than once. Doesn't affect the admin
+   * HTTPS server, which stays reachable over Tailscale as normal (this only
+   * changes which network *new outbound* connections use).
+   */
+  bindWifiForLocalTraffic(): Promise<boolean> {
+    return FileServerNative.bindWifiForLocalTraffic();
+  },
+
+  /** Reinforces auto-reconnect to a specific SSID (Android 10+ only — no-op elsewhere). */
+  suggestWifiNetwork(ssid: string, password: string): Promise<boolean> {
+    return FileServerNative.suggestWifiNetwork(ssid, password);
+  },
+
   /** Sends an SMS via the tablet's own SIM. Requires SEND_SMS permission to already be granted. */
   sendSms(phoneNumber: string, message: string): Promise<boolean> {
     return FileServerNative.sendSms(phoneNumber, message);
+  },
+
+  /** Starts listening for incoming SMS — matching messages fire onSmsCommand. Requires RECEIVE_SMS. */
+  startSmsListener(): Promise<boolean> {
+    return FileServerNative.startSmsListener();
+  },
+
+  stopSmsListener(): Promise<boolean> {
+    return FileServerNative.stopSmsListener();
+  },
+
+  /** Fired for every incoming SMS while the listener is running — JS decides what counts as a command. */
+  onSmsCommand(cb: (e: { from: string; body: string }) => void) {
+    return emitter.addListener('onSmsCommand', cb);
   },
 
   onFileReceived(cb: (file: FsFile) => void) {

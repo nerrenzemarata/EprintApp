@@ -6,8 +6,8 @@
  */
 
 import { UsbPrinter } from '../../modules/usb-printer';
-import { getPrinterConfig } from './printerConfig';
-import { loadESP32IP, checkESP32Reachable } from '../bluetooth/ESP32Service';
+import { getPrinterConfig, setPrinterConfig } from './printerConfig';
+import { loadESP32IP, checkESP32Reachable, discoverESP32Devices, saveESP32IP } from '../bluetooth/ESP32Service';
 import { getSetting, setSetting } from '../database';
 import {
   alertEsp32NotDetected, alertEsp32Detected,
@@ -33,7 +33,7 @@ export interface ReadinessResult {
 }
 
 export const checkAndAutoToggleSystem = async (): Promise<ReadinessResult> => {
-  const printerConfig = await getPrinterConfig();
+  let printerConfig = await getPrinterConfig();
   let printerReady = false;
   let printerMessage = 'No printer configured.';
   if (printerConfig) {
@@ -45,12 +45,33 @@ export const checkAndAutoToggleSystem = async (): Promise<ReadinessResult> => {
     } catch (e: any) {
       printerMessage = e?.message ?? 'Printer check failed.';
     }
+
+    // The saved host is just whatever IP the printer happened to have last
+    // time it was scanned — a router reboot can hand it a different DHCP
+    // lease, and then this check would fail forever against a now-stale IP
+    // until an admin manually re-scans. Re-discover automatically instead,
+    // so a WiFi outage/reconnect can heal itself without that manual step.
+    if (!printerReady) {
+      try {
+        const found = await UsbPrinter.discoverNetworkPrinters(4000);
+        const match = found.find(p => p.name === printerConfig!.name) ?? (found.length === 1 ? found[0] : null);
+        if (match && (match.host !== printerConfig.host || match.port !== printerConfig.port)) {
+          const newConfig = { name: match.name || printerConfig.name, host: match.host, port: match.port };
+          await setPrinterConfig(newConfig);
+          printerConfig = newConfig;
+          const retryStatus = await UsbPrinter.checkPrinterStatus(newConfig.host, newConfig.port);
+          printerReady = retryStatus.ready;
+          printerMessage = retryStatus.message;
+        }
+      } catch (_) { /* re-discovery is best-effort — original failure message stands */ }
+    }
+
     if (!printerReady) alertPrinterNotDetected();
     else if (lastPrinterReady === false) alertPrinterDetected();
     lastPrinterReady = printerReady;
   }
 
-  const esp32Ip = await loadESP32IP();
+  let esp32Ip = await loadESP32IP();
   let esp32Ready = false;
   let esp32Message = 'No cash acceptor configured.';
   if (esp32Ip) {
@@ -60,6 +81,21 @@ export const checkAndAutoToggleSystem = async (): Promise<ReadinessResult> => {
     } catch (e: any) {
       esp32Message = e?.message ?? 'Cash acceptor check failed.';
     }
+
+    // Same DHCP-lease-changed problem as the printer above — re-scan the
+    // subnet and adopt whatever answers if the saved IP stops responding.
+    if (!esp32Ready) {
+      try {
+        const found = await discoverESP32Devices();
+        if (found.length > 0 && found[0] !== esp32Ip) {
+          await saveESP32IP(found[0]);
+          esp32Ip = found[0];
+          esp32Ready = await checkESP32Reachable(esp32Ip);
+          esp32Message = esp32Ready ? 'Cash acceptor is reachable' : `Could not reach ${esp32Ip}`;
+        }
+      } catch (_) { /* re-discovery is best-effort — original failure message stands */ }
+    }
+
     if (!esp32Ready) alertEsp32NotDetected();
     else if (lastEsp32Ready === false) alertEsp32Detected();
     lastEsp32Ready = esp32Ready;

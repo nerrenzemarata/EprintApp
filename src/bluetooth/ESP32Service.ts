@@ -19,6 +19,10 @@ let esp32IP        = DEFAULT_IP;
 let currentBalance = 0;              // accumulated peso balance
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let manualDisconnect = false;
+// Tracks what we last told the ESP32 (enable/disable) so a reconnect can
+// re-assert it — see the onopen handler below for why this matters.
+let acceptorsEnabled = false;
+let connectionListeners: Array<(connected: boolean) => void> = [];
 
 // ── IP persistence ────────────────────────────────────────────────
 
@@ -60,9 +64,26 @@ const probeHost = (host: string, timeoutMs: number): Promise<string | null> => {
   });
 };
 
-/** Quick single-host check — used by the admin "auto-detect readiness" toggle. */
-export const checkESP32Reachable = (ip: string, timeoutMs: number = 2500): Promise<boolean> =>
-  probeHost(ip, timeoutMs).then(result => result !== null);
+/** Quick single-host check — used by the admin "auto-detect readiness" toggle.
+ *  IMPORTANT: this used to always open a brand-new, separate WebSocket to
+ *  the ESP32 just to test reachability, even while PaymentScreen already had
+ *  its own live connection open for an in-progress payment. The ESP32's own
+ *  client log showed "Client 0" / "Client 1" — i.e. it saw TWO simultaneous
+ *  connections — and its relay logic apparently reacts to that (or to the
+ *  probe connection closing right after) by disabling the acceptor, cutting
+ *  off a payment that was still in progress on the *other* (real) connection.
+ *  Two guards against ever opening that duplicate connection again:
+ *  (1) if we already have a live connection to this exact host, just report
+ *  that as reachable instead of opening a second one; (2) never probe at all
+ *  while a payment session has explicitly said not to be disturbed. */
+let paymentSessionActive = false;
+export const setPaymentSessionActive = (active: boolean) => { paymentSessionActive = active; };
+
+export const checkESP32Reachable = (ip: string, timeoutMs: number = 2500): Promise<boolean> => {
+  if (socket?.readyState === WebSocket.OPEN && ip === esp32IP) return Promise.resolve(true);
+  if (paymentSessionActive) return Promise.resolve(true);
+  return probeHost(ip, timeoutMs).then(result => result !== null);
+};
 
 export const discoverESP32Devices = async (
   onProgress?: (scanned: number, total: number) => void
@@ -130,6 +151,14 @@ const _openSocket = (onFirstResult?: (ok: boolean) => void) => {
       clearTimeout(timer);
       onFirstResult?.(true);
       onFirstResult = undefined;
+      connectionListeners.forEach(cb => cb(true));
+      // The ESP32 forgets our "enable" command across a dropped/reconnected
+      // WebSocket (it defaults to acceptors OFF), but the app's own state
+      // doesn't know that happened — PaymentScreen just keeps showing
+      // "waiting for cash" while the physical acceptor is silently disabled.
+      // Re-assert whatever we last commanded so a mid-payment WiFi hiccup
+      // can't leave the relay off while a payment is still in progress.
+      if (acceptorsEnabled) _send({ cmd: 'enable' });
     };
 
     ws.onmessage = (event) => {
@@ -147,6 +176,7 @@ const _openSocket = (onFirstResult?: (ok: boolean) => void) => {
 
     ws.onclose = () => {
       socket = null;
+      connectionListeners.forEach(cb => cb(false));
       if (!manualDisconnect) _scheduleReconnect();
     };
 
@@ -191,18 +221,26 @@ const _send = (cmd: object) => {
   if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(cmd));
 };
 
-export const enableAcceptors  = () => _send({ cmd: 'enable' });
-export const disableAcceptors = () => _send({ cmd: 'disable' });
+export const enableAcceptors  = () => { acceptorsEnabled = true;  _send({ cmd: 'enable' }); };
+export const disableAcceptors = () => { acceptorsEnabled = false; _send({ cmd: 'disable' }); };
 export const resetBalance     = () => { resetPaymentBalance(); _send({ cmd: 'reset' }); };
 
 export const disconnectESP32 = () => {
   manualDisconnect = true;
+  acceptorsEnabled = false;
   if (reconnectTimer) clearTimeout(reconnectTimer);
   socket?.close();
   socket = null;
 };
 
 export const isConnected = () => socket?.readyState === WebSocket.OPEN;
+
+/** Fires on every connect/reconnect/drop — lets the UI show "reconnecting"
+ *  instead of silently sitting on a dead acceptor mid-payment. */
+export const onConnectionChange = (cb: (connected: boolean) => void) => {
+  connectionListeners.push(cb);
+  return { remove: () => { connectionListeners = connectionListeners.filter(l => l !== cb); } };
+};
 
 // kept for compatibility
 export const onESP32Data = (_cb: (data: any) => void) => {};

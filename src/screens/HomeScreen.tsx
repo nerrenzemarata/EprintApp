@@ -1,15 +1,15 @@
 import React, { useEffect, useCallback, useState, useRef } from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet, SafeAreaView, StatusBar,
-  PermissionsAndroid, Platform, Alert, BackHandler, Animated,
+  BackHandler, Animated,
 } from 'react-native';
 import { useFocusEffect } from '@react-navigation/native';
 import Svg, { Rect, Path, Circle, Line } from 'react-native-svg';
+import { WebView } from 'react-native-webview';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RootStackParamList } from '../types';
 import { T, shadow } from '../theme';
 import HexBackground from '../components/HexBackground';
-import { FileServer } from '../../modules/file-server';
 import { getSetting } from '../database';
 import { sweepAbandonedUploads } from '../services/fileCleanup';
 import {
@@ -20,15 +20,21 @@ import {
 // phone takes effect on the kiosk without needing an app restart.
 const SYSTEM_CHECK_MS = 8000;
 
-const CAMERA_PORT = 8082;
-// Lets an admin watch who's at the kiosk via the remote admin page's Camera
-// tab. Only runs while Home is focused/idle (see the effect below) — if the
-// admin is standing at the tablet itself navigating Admin screens, the feed
-// pauses, which is fine since remote viewing is the point.
-const CAMERA_MONITORING_ENABLED = true;
-
 const IDLE_TIMEOUT_MS = 30_000;
 const TUTORIAL_STEP_MS = 5000;
+
+// Same always-on native camera stream the Admin "Camera" tab watches
+// remotely (started at boot in App.tsx) — reused here for a small selfie
+// preview so customers can see themselves before touching the screen.
+// Mirrored via CSS since the raw feed isn't flipped for a "look in a mirror"
+// selfie feel, unlike expo-camera's CameraView which mirrors automatically.
+const CAMERA_PORT = 8082;
+const SELFIE_STREAM_HTML = `<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+  <style>html,body{margin:0;padding:0;background:#0f1a4a;height:100%;overflow:hidden}
+  img{width:100%;height:100%;object-fit:cover;display:block;transform:scaleX(-1)}</style></head>
+  <body><img src="http://127.0.0.1:${CAMERA_PORT}/stream"
+    onerror="window.ReactNativeWebView.postMessage('error')"
+    onload="window.ReactNativeWebView.postMessage('loaded')"></body></html>`;
 // Full-page recreations of the actual customer-flow screens (see
 // src/components/IdlePreviews.tsx) — not just icon+text summaries, so this
 // shows what each real screen looks like, in order.
@@ -41,6 +47,11 @@ type Props = {
 export default function HomeScreen({ navigation }: Props) {
   const [systemEnabled, setSystemEnabled] = useState(true);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const [cameraPreviewOn, setCameraPreviewOn] = useState(true);
+  const [cameraStreamError, setCameraStreamError] = useState(false);
+  const [cameraStreamKey, setCameraStreamKey] = useState(0);
+  const cameraRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [idle, setIdle] = useState(false);
   const [tutorialStep, setTutorialStep] = useState(0);
@@ -82,6 +93,30 @@ export default function HomeScreen({ navigation }: Props) {
     }, [resetIdleTimer])
   );
 
+  // Retry the stream (e.g. camera server was mid-restart) whenever the admin
+  // toggle flips back on.
+  useEffect(() => {
+    if (cameraPreviewOn) setCameraStreamError(false);
+  }, [cameraPreviewOn]);
+
+  // The MJPEG feed can drop momentarily (camera server restarting, briefly
+  // busy with the 2x2 photo screen, etc.) — without a retry, one dropped
+  // frame's onerror used to hide the preview for good until something else
+  // (admin toggling the setting, or a full remount) happened to reset it,
+  // with no indication to anyone that it had silently died. Auto-retry every
+  // 5s while errored, bumping the key to force the WebView to reload the
+  // stream from scratch.
+  useEffect(() => {
+    if (!cameraStreamError) return;
+    cameraRetryTimerRef.current = setTimeout(() => {
+      setCameraStreamKey(k => k + 1);
+      setCameraStreamError(false);
+    }, 5000);
+    return () => {
+      if (cameraRetryTimerRef.current) clearTimeout(cameraRetryTimerRef.current);
+    };
+  }, [cameraStreamError]);
+
   // Auto-cycle the "how to use" steps while idle. All slides stay mounted
   // (see render below); each step crossfades the outgoing slide's own
   // opacity to 0 while fading the incoming slide's own opacity to 1, in
@@ -116,6 +151,10 @@ export default function HomeScreen({ navigation }: Props) {
           const v = await getSetting('system_enabled', '1');
           if (mounted) setSystemEnabled(v !== '0');
         } catch (_) {}
+        try {
+          const cam = await getSetting('home_camera_preview_enabled', '1');
+          if (mounted) setCameraPreviewOn(cam !== '0');
+        } catch (_) {}
       };
       check();
       pollRef.current = setInterval(check, SYSTEM_CHECK_MS);
@@ -143,33 +182,6 @@ export default function HomeScreen({ navigation }: Props) {
     }, [])
   );
 
-  useEffect(() => {
-    if (!CAMERA_MONITORING_ENABLED) return;
-    let mounted = true;
-    (async () => {
-      try {
-        if (Platform.OS === 'android') {
-          const results = await PermissionsAndroid.requestMultiple([
-            PermissionsAndroid.PERMISSIONS.CAMERA,
-            PermissionsAndroid.PERMISSIONS.RECORD_AUDIO,
-          ]);
-          if (!mounted) return;
-          if (results[PermissionsAndroid.PERMISSIONS.CAMERA] !== PermissionsAndroid.RESULTS.GRANTED) {
-            Alert.alert('Camera', 'Permission denied — camera monitoring disabled.');
-            return;
-          }
-        }
-        await FileServer.startCameraServer(CAMERA_PORT);
-      } catch (e: any) {
-        if (mounted) Alert.alert('Camera Error', e?.message ?? String(e));
-      }
-    })();
-    return () => {
-      mounted = false;
-      FileServer.stopCameraServer().catch(() => {});
-    };
-  }, []);
-
   return (
     <SafeAreaView style={styles.screen}>
       <HexBackground />
@@ -186,6 +198,11 @@ export default function HomeScreen({ navigation }: Props) {
             <Animated.View
               key={i}
               pointerEvents="none"
+              // Android-only: without this, the elevation shadows on each
+              // slide's cards don't fade in step with the opacity animation —
+              // they flash as a hard black outline/stroke mid-crossfade
+              // instead of scaling down smoothly with the rest of the view.
+              needsOffscreenAlphaCompositing
               style={[StyleSheet.absoluteFill, { opacity: slideOpacities[i] }]}
             >
               <SlideComp />
@@ -265,7 +282,27 @@ export default function HomeScreen({ navigation }: Props) {
           </View>
         </TouchableOpacity>
 
-        {/* 2×2 PHOTO button — temporarily disabled */}
+        {/* 2×2 PHOTO — temporarily disabled again by request. Fully working
+            (camera capture, USB/Bluetooth/QR upload, 6 packages, per-format
+            admin pricing, direct-IPP printing) — kept here commented out so
+            it can be re-enabled by swapping this block back in.
+
+        <TouchableOpacity style={styles.homeBtn} onPress={() => navigation.navigate('Photo2x2')} activeOpacity={0.85}>
+          <View style={styles.hbIcon}>
+            <Svg width={46} height={46} viewBox="0 0 46 46" fill="none">
+              <Rect x="4" y="14" width="38" height="26" rx="4" stroke={T.navy} strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"/>
+              <Circle cx="23" cy="27" r="8" stroke={T.navy} strokeWidth="2.5"/>
+              <Circle cx="23" cy="27" r="4" stroke={T.navy} strokeWidth="2"/>
+              <Path d="M16 14v-3a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v3" stroke={T.navy} strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"/>
+              <Circle cx="36" cy="21" r="2" fill={T.navy}/>
+            </Svg>
+          </View>
+          <View style={styles.hbContent}>
+            <Text style={styles.hbTitle}>2×2 PHOTO</Text>
+            <Text style={styles.hbSub}>Passport &amp; ID photos</Text>
+          </View>
+        </TouchableOpacity>
+        */}
         <View style={[styles.homeBtn, styles.homeBtnDisabled]}>
           <View style={styles.hbIcon}>
             <Svg width={46} height={46} viewBox="0 0 46 46" fill="none">
@@ -327,7 +364,6 @@ export default function HomeScreen({ navigation }: Props) {
           <Text style={styles.acceptLbl}>We Accept:</Text>
           <View style={styles.acceptPills}>
             <View style={styles.pill}><Text style={styles.pillText}>💵 Cash</Text></View>
-            <View style={[styles.pill, { opacity: 0.5 }]}><Text style={[styles.pillText, { color: '#1572E8' }]}>📱 GCash (Offline)</Text></View>
             <View style={styles.pill}><Text style={styles.pillText}>🪙 Coin</Text></View>
           </View>
           <Text style={styles.touchHint}>Touch screen to begin</Text>
@@ -338,13 +374,34 @@ export default function HomeScreen({ navigation }: Props) {
       )}
       </View>
 
-      {/* Admin hidden tap */}
+      {/* Standby selfie preview — lets customers see themselves before they
+          touch anything. Reuses the always-on native camera stream (started
+          at boot in App.tsx) that the Admin "Camera" tab also watches. */}
+      {cameraPreviewOn && (
+        <View style={styles.selfieBox} pointerEvents="none">
+          {cameraStreamError ? (
+            <View style={styles.selfieRetryWrap}>
+              <Text style={styles.selfieRetryIcon}>📷</Text>
+              <Text style={styles.selfieRetryText}>Reconnecting…</Text>
+            </View>
+          ) : (
+            <WebView
+              key={cameraStreamKey}
+              source={{ html: SELFIE_STREAM_HTML }}
+              style={styles.selfieWebview}
+              scrollEnabled={false}
+              javaScriptEnabled
+              onMessage={(e) => { if (e.nativeEvent.data === 'error') setCameraStreamError(true); }}
+            />
+          )}
+        </View>
+      )}
+
+      {/* Admin hidden tap — fully invisible, same corner + hit area as before */}
       <TouchableOpacity
         style={styles.adminTap}
         onPress={() => navigation.navigate('AdminLogin')}
-      >
-        <Text style={styles.adminTapText}>Admin</Text>
-      </TouchableOpacity>
+      />
     </SafeAreaView>
   );
 }
@@ -543,15 +600,45 @@ hbContent: { flex: 1 },
     backgroundColor: T.gold,
     width: 22,
   },
+  selfieBox: {
+    position: 'absolute',
+    top: 16,
+    right: 16,
+    width: 96,
+    height: 96,
+    borderRadius: 20,
+    overflow: 'hidden',
+    borderWidth: 3,
+    borderColor: T.gold,
+    backgroundColor: '#0f1a4a',
+    zIndex: 20,
+    elevation: 8,
+  },
+  selfieWebview: {
+    flex: 1,
+    backgroundColor: 'transparent',
+  },
+  selfieRetryWrap: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+  },
+  selfieRetryIcon: {
+    fontSize: 22,
+    opacity: 0.5,
+  },
+  selfieRetryText: {
+    fontSize: 9,
+    fontWeight: '700',
+    color: 'rgba(255,255,255,0.7)',
+    textAlign: 'center',
+  },
   adminTap: {
     position: 'absolute',
     top: 12,
     left: 16,
-    padding: 8,
-  },
-  adminTapText: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: 'rgba(26,42,108,0.2)',
+    width: 60,
+    height: 40,
   },
 });

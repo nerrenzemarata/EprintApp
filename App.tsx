@@ -4,17 +4,20 @@ import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { ActivityIndicator, View, Alert, PermissionsAndroid, Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { FileServer, FsRemotePrint } from './modules/file-server';
+import * as KeepAwake from 'expo-keep-awake';
 import { RootStackParamList } from './src/types';
 
 const navigationRef = createNavigationContainerRef<RootStackParamList>();
 
-import { initDatabase } from './src/database';
+import { initDatabase, getSetting } from './src/database';
 import { startAdminServer } from './src/services/adminServer';
 import { isAutoDetectEnabled, startAutoDetectLoop } from './src/services/readinessCheck';
 import { sweepAbandonedUploads } from './src/services/fileCleanup';
+import { startSmsCommandListener } from './src/services/smsCommands';
 import { AppState, PrintOptions } from './src/types';
 
 const NAV_STATE_KEY = 'NAV_STATE';
+const CAMERA_PORT = 8082;
 
 import HomeScreen from './src/screens/HomeScreen';
 import FileSendOptionsScreen from './src/screens/FileSendOptionsScreen';
@@ -22,6 +25,7 @@ import FileSelectionScreen from './src/screens/FileSelectionScreen';
 import PrintOptionsScreen from './src/screens/PrintOptionsScreen';
 import PaymentScreen from './src/screens/PaymentScreen';
 import PrintingScreen from './src/screens/PrintingScreen';
+import SurveyScreen from './src/screens/SurveyScreen';
 import CompletedScreen from './src/screens/CompletedScreen';
 import PhotocopyScreen from './src/screens/PhotocopyScreen';
 import BluetoothScreen from './src/screens/BluetoothScreen';
@@ -35,6 +39,7 @@ import TemplateLoginScreen from './src/screens/TemplateLoginScreen';
 import Photo2x2Screen from './src/screens/Photo2x2Screen';
 import Photo2x2PackagesScreen from './src/screens/Photo2x2PackagesScreen';
 import Photo2x2PrintScreen from './src/screens/Photo2x2PrintScreen';
+import IdleScreenSaver from './src/components/IdleScreenSaver';
 import { Kiosk } from 'kiosk';
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
@@ -89,11 +94,30 @@ export default function App() {
 
   useEffect(() => {
     const init = async () => {
+      // Kiosk display must never fully sleep — Android's own screen timeout
+      // would otherwise power the display off and need the physical power
+      // button to wake it back up, bypassing our own dim/idle handling
+      // (IdleScreenSaver) entirely.
+      KeepAwake.activateKeepAwakeAsync().catch(() => {});
       await initDatabase();
       setDbReady(true);
       // Always-on so the tablet's price/vouchers/etc. can be managed from a
       // phone on the same WiFi at any time, not just while Admin is open.
       startAdminServer().catch(() => {});
+      // Keeps printer/ESP32 traffic on WiFi even once an always-on VPN
+      // (Tailscale) takes over as the default network — see the native
+      // function's own comment for why this is needed.
+      FileServer.bindWifiForLocalTraffic().catch(() => {});
+      // Reinforces auto-reconnect specifically to the kiosk's configured WiFi
+      // network (Admin → Printer tab), on top of the generic reconnect nudge
+      // above — see project_wifi_auto_reconnect memory. No-op if not yet
+      // configured or on Android < 10.
+      Promise.all([
+        getSetting('wifi_ssid', ''),
+        getSetting('wifi_password', ''),
+      ]).then(([ssid, password]) => {
+        if (ssid && password) FileServer.suggestWifiNetwork(ssid, password).catch(() => {});
+      }).catch(() => {});
       isAutoDetectEnabled().then(on => { if (on) startAutoDetectLoop(); }).catch(() => {});
       sweepAbandonedUploads().catch(() => {});
       // Requested silently at boot so SMS alerts (printer/ESP32/jam/low-ink)
@@ -101,7 +125,43 @@ export default function App() {
       // customer mid-flow to ask for permission later.
       if (Platform.OS === 'android') {
         PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.SEND_SMS).catch(() => {});
+        PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.RECEIVE_SMS)
+          .then(result => { if (result === PermissionsAndroid.RESULTS.GRANTED) startSmsCommandListener(); })
+          .catch(() => {});
       }
+      // Camera monitor: always-on from boot (not tied to being on any
+      // particular screen) so the remote admin's Camera view works any time,
+      // matching the admin server above. Photo2x2Screen still pauses this
+      // itself right before it needs the physical camera exclusively.
+      //
+      // openCamera() can transiently fail right at cold boot (camera HW /
+      // CameraService not fully ready yet, briefly held by another app,
+      // etc.) — that used to be a silent, permanent failure for the rest of
+      // the session since nothing ever retried. Retry a few times with a
+      // growing delay before giving up; the one-time Admin → Camera setup
+      // flow (AdminDashboardScreen) is the fallback if it's a genuine
+      // permission problem rather than a timing one.
+      (async () => {
+        try {
+          if (Platform.OS === 'android') {
+            const results = await PermissionsAndroid.requestMultiple([
+              PermissionsAndroid.PERMISSIONS.CAMERA,
+              PermissionsAndroid.PERMISSIONS.RECORD_AUDIO,
+            ]);
+            if (results[PermissionsAndroid.PERMISSIONS.CAMERA] !== PermissionsAndroid.RESULTS.GRANTED) return;
+          }
+          const delaysMs = [0, 2000, 4000];
+          for (let i = 0; i < delaysMs.length; i++) {
+            if (delaysMs[i] > 0) await new Promise(r => setTimeout(r, delaysMs[i]));
+            try {
+              await FileServer.startCameraServer(CAMERA_PORT);
+              break;
+            } catch (_) {
+              if (i === delaysMs.length - 1) throw _;
+            }
+          }
+        } catch (_) {}
+      })();
       try {
         const saved = await AsyncStorage.getItem(NAV_STATE_KEY);
         if (saved) {
@@ -113,7 +173,8 @@ export default function App() {
       // can exit it. No-ops harmlessly if this device isn't Device Owner yet.
       try {
         const isOwner = await Kiosk.isDeviceOwner();
-        if (isOwner) await Kiosk.startLockTask();
+        const lockEnabled = (await getSetting('kiosk_lock_enabled', '1')) !== '0';
+        if (isOwner && lockEnabled) await Kiosk.startLockTask();
       } catch (_) {}
     };
     init();
@@ -147,6 +208,7 @@ export default function App() {
   }
 
   return (
+    <IdleScreenSaver>
     <NavigationContainer ref={navigationRef} initialState={initialNavState} onStateChange={onNavStateChange}>
       <Stack.Navigator screenOptions={{ headerShown: false }}>
         <Stack.Screen name="Home" component={HomeScreen} />
@@ -173,6 +235,9 @@ export default function App() {
         <Stack.Screen name="Printing">
           {props => <PrintingScreen {...props} appState={appState} />}
         </Stack.Screen>
+        <Stack.Screen name="Survey">
+          {props => <SurveyScreen {...props} appState={appState} updateAppState={updateAppState} />}
+        </Stack.Screen>
         <Stack.Screen name="Completed">
           {props => <CompletedScreen {...props} appState={appState} resetApp={resetApp} updateAppState={updateAppState} />}
         </Stack.Screen>
@@ -196,5 +261,6 @@ export default function App() {
         </Stack.Screen>
       </Stack.Navigator>
     </NavigationContainer>
+    </IdleScreenSaver>
   );
 }

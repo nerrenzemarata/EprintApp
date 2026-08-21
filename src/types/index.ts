@@ -22,14 +22,21 @@ export interface AppState {
   transactionId?: string;
   voucherCode?: string;
   voucherAmount?: number;
+  /** Where the current voucherCode came from — lets Completed show the right message */
+  voucherSource?: 'change' | 'survey';
   /** True while a Bluetooth transfer is still in progress after navigating to PrintOptions */
   btReceiving?: boolean;
+  /** 0–1 real transfer progress for the receiving overlay on PrintOptions, from onFileProgress */
+  btProgress?: number;
   /** Set when a subscriber is logged in and printing via their account */
   subscriberAccountId?: string;
   /** HTML for 2x2 photo print job */
   photo2x2Html?: string;
+  /** Color mode chosen for the 2x2 print job — pixels are already baked into
+   *  photo2x2Html either way, this is only for telling the printer which ink mode to use */
+  photo2x2Color?: boolean;
   /** Temporary: photo received via QR/BT upload for 2x2 flow */
-  photo2x2Upload?: { base64: string; mimeType: string };
+  photo2x2Upload?: { uri: string; mimeType: string };
 }
 
 export interface Transaction {
@@ -42,7 +49,7 @@ export interface Transaction {
   paperSize: string;
   copies: number;
   totalAmount: number;
-  paymentMethod: 'cash' | 'gcash' | 'voucher';
+  paymentMethod: 'cash' | 'gcash' | 'voucher' | 'free';
   paymentStatus: 'completed' | 'pending' | 'failed';
   files: string;
 }
@@ -54,6 +61,8 @@ export interface Voucher {
   status: 'active' | 'used' | 'expired';
   createdAt: string;
   expiresAt?: string;
+  /** Where the voucher came from — 'admin' (manually generated), 'survey' (reward), 'change' (payment change), 'refund' (printer jam/out-of-paper) */
+  source?: string;
 }
 
 export interface Pricing {
@@ -73,6 +82,19 @@ export interface Template {
   isPermanent: number; // 0 or 1
   accountId: string | null;
   isPublic: number; // 0 = private, 1 = public
+}
+
+export interface SurveyResponse {
+  id?: number;
+  speedRating: number;
+  printQualityRating: number;
+  easeOfUseRating: number;
+  paymentMethod: string;
+  reliability: string;
+  recommend: string;
+  comment: string;
+  voucherCode: string | null;
+  createdAt: string;
 }
 
 export interface Subscription {
@@ -97,6 +119,7 @@ export type RootStackParamList = {
   PrintOptions: undefined;
   Payment: undefined;
   Printing: undefined;
+  Survey: undefined;
   Completed: undefined;
   AdminLogin: undefined;
   AdminDashboard: undefined;

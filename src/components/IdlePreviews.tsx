@@ -156,7 +156,6 @@ export function HomeSlide() {
         <Text style={hm.acceptLbl}>We Accept:</Text>
         <View style={hm.acceptPills}>
           <View style={hm.pill}><Text style={hm.pillText}>💵 Cash</Text></View>
-          <View style={[hm.pill, { opacity: 0.5 }]}><Text style={[hm.pillText, { color: '#1572E8' }]}>📱 GCash (Offline)</Text></View>
           <View style={hm.pill}><Text style={hm.pillText}>🪙 Coin</Text></View>
         </View>
       </View>
@@ -402,7 +401,7 @@ export function PaymentSlide() {
 
           <View style={pay.tabs}>
             <View style={[pay.tab, pay.tabActive]}><Text style={pay.tabTextActive}>💵 Bills / Coins</Text></View>
-            <View style={[pay.tab, pay.tabDisabled]}><Text style={pay.tabTextDisabled}>📱 GCash (Offline)</Text></View>
+            <View style={pay.tab}><Text style={pay.tabText}>📱 GCash</Text></View>
           </View>
 
           <View style={pay.voucherSection}>

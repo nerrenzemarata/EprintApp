@@ -8,9 +8,12 @@ import {
   Alert,
 } from 'react-native';
 import * as Print from 'expo-print';
+import * as FileSystem from 'expo-file-system/legacy';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RootStackParamList, AppState } from '../types';
 import { T } from '../theme';
+import { UsbPrinter } from '../../modules/usb-printer';
+import { getPrinterConfig } from '../services/printerConfig';
 
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'Photo2x2Print'>;
@@ -23,13 +26,29 @@ export default function Photo2x2PrintScreen({ navigation, appState, updateAppSta
     (async () => {
       try {
         if (appState.photo2x2Html) {
-          await Print.printAsync({ html: appState.photo2x2Html });
+          const printerConfig = await getPrinterConfig();
+          if (!printerConfig) throw new Error('No printer configured. Ask an admin to set one up in Admin → Printer.');
+          // printToFileAsync (not printAsync) so this goes straight to the
+          // kiosk's own configured printer via the same direct-IPP path every
+          // other print job in this app uses — printAsync instead opens
+          // Android's OS print dialog, which picks whatever printer the OS
+          // happens to auto-discover (not necessarily the admin-configured
+          // one) and adds its own memory-hungry rendering pipeline on top.
+          const { uri } = await Print.printToFileAsync({ html: appState.photo2x2Html });
+          try {
+            await UsbPrinter.printDirect(
+              printerConfig.host, uri, 'application/pdf', [], 1,
+              printerConfig.port, appState.photo2x2Color ?? true,
+            );
+          } finally {
+            FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => {});
+          }
         }
       } catch (e: any) {
         Alert.alert('Print Error', e?.message ?? String(e));
       } finally {
         // Clear photo2x2 state and go home
-        updateAppState({ photo2x2Html: undefined, estimatedPrice: 0 });
+        updateAppState({ photo2x2Html: undefined, photo2x2Color: undefined, estimatedPrice: 0 });
         navigation.navigate('Home');
       }
     })();

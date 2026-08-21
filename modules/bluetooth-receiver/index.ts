@@ -48,6 +48,10 @@ export const BluetoothReceiver = {
   requestDiscoverable(seconds = 300): Promise<boolean> {
     return BluetoothReceiverNative.requestDiscoverable(seconds);
   },
+  /** True if the adapter is already visible to other devices — lets callers skip re-showing the consent dialog */
+  isDiscoverable(): Promise<boolean> {
+    return BluetoothReceiverNative.isDiscoverable();
+  },
   startWatching(): Promise<boolean> {
     return BluetoothReceiverNative.startWatching();
   },

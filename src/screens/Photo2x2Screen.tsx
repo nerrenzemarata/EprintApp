@@ -4,8 +4,8 @@ import {
   StatusBar, ActivityIndicator, Alert, Image,
 } from 'react-native';
 import { CameraView, useCameraPermissions } from 'expo-camera';
-import * as FileSystem from 'expo-file-system/legacy';
 import * as ImagePicker from 'expo-image-picker';
+import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
 import { useFocusEffect } from '@react-navigation/native';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import Svg, { Rect, Path, Circle } from 'react-native-svg';
@@ -14,6 +14,21 @@ import { T, shadow } from '../theme';
 import { FileServer } from '../../modules/file-server';
 
 type Phase = 'choose' | 'upload' | 'idle' | 'countdown' | 'capturing' | 'preview';
+
+// Photo2x2PackagesScreen embeds this same photo once per print cell — up to
+// ~14 copies for the biggest sets — so a raw multi-megapixel camera capture
+// (often 3000px+ per side) reliably OOMs the print engine once it has to
+// decode that many full-res copies at once. The largest physical cell here
+// is only 2×2in, so 900px on the long side is already well past 300dpi and
+// keeps each embedded copy small.
+const PRINT_MAX_DIM = 900;
+
+async function resizeForPrint(source: string): Promise<{ base64: string; mimeType: string }> {
+  const rendered = await ImageManipulator.manipulate(source).resize({ width: PRINT_MAX_DIM }).renderAsync();
+  const saved = await rendered.saveAsync({ base64: true, compress: 0.85, format: SaveFormat.JPEG });
+  if (!saved.base64) throw new Error('Could not process photo');
+  return { base64: saved.base64, mimeType: 'image/jpeg' };
+}
 
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'Photo2x2'>;
@@ -96,11 +111,21 @@ export default function Photo2x2Screen({ navigation, appState, updateAppState }:
   // ── When returning from QR/BT screens → go straight to preview ───────────
   useFocusEffect(useCallback(() => {
     if (appState.photo2x2Upload) {
-      const { base64, mimeType: mime } = appState.photo2x2Upload;
+      const { uri } = appState.photo2x2Upload;
       updateAppState({ photo2x2Upload: undefined });
-      setPhotoBase64(base64);
-      setMimeType(mime);
-      setPhase('preview');
+      setPhase('capturing');
+      resizeForPrint(uri)
+        .then(resized => {
+          if (!mountedRef.current) return;
+          setPhotoBase64(resized.base64);
+          setMimeType(resized.mimeType);
+          setPhase('preview');
+        })
+        .catch(e => {
+          if (!mountedRef.current) return;
+          Alert.alert('Error', e?.message ?? 'Could not process photo');
+          setPhase('idle');
+        });
     }
   }, [appState.photo2x2Upload]));
 
@@ -123,17 +148,14 @@ export default function Photo2x2Screen({ navigation, appState, updateAppState }:
         allowsEditing: true,
         aspect: [1, 1],
         quality: 0.95,
-        base64: true,
       });
       if (result.canceled) return;
       const asset = result.assets[0];
       if (!mountedRef.current) return;
-      const b64 = asset.base64 ?? await FileSystem.readAsStringAsync(asset.uri, {
-        encoding: FileSystem.EncodingType.Base64,
-      });
-      if (!b64) { Alert.alert('Error', 'Could not read image'); return; }
-      setMimeType('image/jpeg');
-      setPhotoBase64(b64);
+      const resized = await resizeForPrint(asset.uri);
+      if (!mountedRef.current) return;
+      setMimeType(resized.mimeType);
+      setPhotoBase64(resized.base64);
       setPhase('preview');
     } catch (e: any) {
       Alert.alert('Upload Failed', e?.message ?? String(e));
@@ -148,11 +170,10 @@ export default function Photo2x2Screen({ navigation, appState, updateAppState }:
       const result = await cameraRef.current?.takePictureAsync({ base64: false, quality: 0.92, exif: false });
       if (!result?.uri) throw new Error('No photo returned from camera');
       if (!mountedRef.current) return;
-      const base64 = await FileSystem.readAsStringAsync(result.uri, { encoding: FileSystem.EncodingType.Base64 });
-      if (!base64) throw new Error('Could not read photo file');
+      const resized = await resizeForPrint(result.uri);
       if (!mountedRef.current) return;
-      setMimeType('image/jpeg');
-      setPhotoBase64(base64);
+      setMimeType(resized.mimeType);
+      setPhotoBase64(resized.base64);
       setPhase('preview');
     } catch (e: any) {
       if (!mountedRef.current) return;

@@ -19,6 +19,7 @@
       "predictiveBackGestureEnabled": false,
       "package": "com.nerrenzem.EPrint",
       "permissions": [
+        "SEND_SMS",
         "RECEIVE_SMS",
         "READ_SMS",
         "READ_EXTERNAL_STORAGE",
@@ -26,7 +27,8 @@
         "READ_MEDIA_VIDEO",
         "android.permission.MANAGE_EXTERNAL_STORAGE",
         "android.permission.ACCESS_FINE_LOCATION",
-        "android.permission.NEARBY_WIFI_DEVICES"
+        "android.permission.NEARBY_WIFI_DEVICES",
+        "android.permission.CHANGE_NETWORK_STATE"
       ]
     },
     "web": {

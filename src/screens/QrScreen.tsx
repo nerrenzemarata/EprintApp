@@ -8,7 +8,6 @@ import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RouteProp } from '@react-navigation/native';
 import { RootStackParamList, AppState } from '../types';
 import { FileServer, FsFile } from '../../modules/file-server';
-import * as FileSystem from 'expo-file-system/legacy';
 import { saveTemplate, getSetting } from '../database';
 import { T, shadow, common } from '../theme';
 import StepBar from '../components/StepBar';
@@ -46,12 +45,29 @@ export default function QrScreen({ navigation, route, appState, updateAppState }
   const [uploadPct, setUploadPct]   = useState(0);
 
   const waveAnim = useRef(new Animated.Value(0)).current;
+  const warnPulse = useRef(new Animated.Value(0)).current;
   const subsRef  = useRef<any[]>([]);
 
   // Indeterminate wave animation while waiting
   useEffect(() => {
     const loop = Animated.loop(
       Animated.timing(waveAnim, { toValue: 1, duration: 1600, useNativeDriver: false })
+    );
+    loop.start();
+    return () => loop.stop();
+  }, []);
+
+  // Pulsing "turn off mobile data" reminder — phones with cellular data ON
+  // often route the upload page's HTTP request over data instead of the
+  // kiosk's own (no-internet) local hotspot, so it just times out even
+  // though the phone shows connected to the right WiFi. This needs to be
+  // impossible to miss, hence the animation rather than static text.
+  useEffect(() => {
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(warnPulse, { toValue: 1, duration: 700, useNativeDriver: true }),
+        Animated.timing(warnPulse, { toValue: 0, duration: 700, useNativeDriver: true }),
+      ])
     );
     loop.start();
     return () => loop.stop();
@@ -109,10 +125,7 @@ export default function QrScreen({ navigation, route, appState, updateAppState }
             try {
               const ext = file.name.split('.').pop()?.toLowerCase();
               const mime = ext === 'png' ? 'image/png' : 'image/jpeg';
-              const base64 = await FileSystem.readAsStringAsync(file.uri, {
-                encoding: FileSystem.EncodingType.Base64,
-              });
-              updateAppState({ photo2x2Upload: { base64, mimeType: mime } });
+              updateAppState({ photo2x2Upload: { uri: file.uri, mimeType: mime } });
               setTimeout(() => navigation.navigate('Photo2x2'), 800);
             } catch (_) {
               Alert.alert('Error', 'Could not read uploaded photo.');
@@ -231,6 +244,27 @@ export default function QrScreen({ navigation, route, appState, updateAppState }
       <View style={styles.main}>
         <Text style={styles.title}>Upload via QR Code</Text>
         <Text style={styles.subtitle}>Follow the two steps below to send your file wirelessly</Text>
+
+        {/* ── Mobile data reminder ─────────────────────────────────────
+            This kiosk's hotspot has no internet — a phone with mobile
+            data still on will route the upload request over data instead
+            of the WiFi it just joined, so it looks "connected" but the
+            upload page never loads. */}
+        <Animated.View
+          style={[
+            styles.dataWarnBanner,
+            {
+              transform: [{ scale: warnPulse.interpolate({ inputRange: [0, 1], outputRange: [1, 1.035] }) }],
+              shadowOpacity: warnPulse.interpolate({ inputRange: [0, 1], outputRange: [0.15, 0.4] }),
+            },
+          ]}
+        >
+          <Text style={styles.dataWarnIcon}>📵</Text>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.dataWarnTitle}>Turn OFF Mobile Data on your phone!</Text>
+            <Text style={styles.dataWarnSub}>Keep only WiFi on — Mobile Data will block the upload from working.</Text>
+          </View>
+        </Animated.View>
 
         {/* ── Two QR panels ─────────────────────────────────────────── */}
         <View style={styles.mainCard}>
@@ -372,6 +406,26 @@ const styles = StyleSheet.create({
 
   title:    { fontSize: 24, fontWeight: '800', color: NAVY },
   subtitle: { fontSize: 13, color: MUTED },
+
+  dataWarnBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 14,
+    width: '100%',
+    backgroundColor: '#fef2f2',
+    borderWidth: 2,
+    borderColor: '#ef4444',
+    borderRadius: 16,
+    paddingVertical: 12,
+    paddingHorizontal: 18,
+    shadowColor: '#ef4444',
+    shadowOffset: { width: 0, height: 0 },
+    shadowRadius: 10,
+    elevation: 4,
+  },
+  dataWarnIcon:  { fontSize: 32 },
+  dataWarnTitle: { fontSize: 16, fontWeight: '900', color: '#b91c1c' },
+  dataWarnSub:   { fontSize: 12, fontWeight: '600', color: '#991b1b', marginTop: 2 },
 
   // ── Main card ──
   mainCard: {

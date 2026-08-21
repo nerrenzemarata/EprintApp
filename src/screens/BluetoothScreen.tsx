@@ -3,11 +3,11 @@ import {
   View, Text, TouchableOpacity, StyleSheet, SafeAreaView,
   ActivityIndicator, Animated, Alert,
 } from 'react-native';
+import Svg, { Path } from 'react-native-svg';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RouteProp } from '@react-navigation/native';
 import { RootStackParamList, AppState } from '../types';
 import { BluetoothReceiver, BtFile } from '../../modules/bluetooth-receiver';
-import * as FileSystem from 'expo-file-system/legacy';
 import { saveTemplate, getSetting } from '../database';
 import { T, shadow, common } from '../theme';
 import StepBar from '../components/StepBar';
@@ -34,6 +34,12 @@ export default function BluetoothScreen({ navigation, route, updateAppState }: P
   const [incomingName, setIncomingName] = useState('');
   const [progress, setProgress]     = useState(0);
   const [totalBytes, setTotalBytes] = useState(0);
+  // null = not checked yet. Android requires a human tap on its own "Make
+  // this device visible?" popup before the adapter actually becomes
+  // discoverable — requestDiscoverable() only *asks*, it doesn't confirm.
+  // Without this check the kiosk would show "Waiting for file..." even when
+  // no one ever answered that popup, silently unreachable from a fresh scan.
+  const [visible, setVisible] = useState<boolean | null>(null);
   const progressAnim = useRef(new Animated.Value(0)).current;
   const pulseAnim    = useRef(new Animated.Value(1)).current;
   const dotAnim      = useRef(new Animated.Value(0)).current;
@@ -67,6 +73,34 @@ export default function BluetoothScreen({ navigation, route, updateAppState }: P
   }, [stage]);
 
   const subsRef = useRef<{ remove: () => void }[]>([]);
+  const visiblePollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const checkVisibility = useCallback(async () => {
+    try {
+      setVisible(await BluetoothReceiver.isDiscoverable());
+    } catch (_) {
+      // leave last known value — a transient query failure isn't proof it dropped
+    }
+  }, []);
+
+  // Keep re-checking while waiting for a file — the only way to catch the
+  // consent popup never having been answered, or the adapter later dropping
+  // out of discoverable mode on its own.
+  useEffect(() => {
+    if (stage !== 'waiting') {
+      if (visiblePollRef.current) { clearInterval(visiblePollRef.current); visiblePollRef.current = null; }
+      return;
+    }
+    visiblePollRef.current = setInterval(checkVisibility, 4000);
+    return () => {
+      if (visiblePollRef.current) { clearInterval(visiblePollRef.current); visiblePollRef.current = null; }
+    };
+  }, [stage, checkVisibility]);
+
+  const makeVisible = async () => {
+    await BluetoothReceiver.requestDiscoverable(0);
+    setTimeout(checkVisibility, 1200);
+  };
 
   const init = useCallback(async () => {
     setStageSync('setup');
@@ -114,9 +148,6 @@ export default function BluetoothScreen({ navigation, route, updateAppState }: P
 
   const proceedToWatching = useCallback(async () => {
     try {
-      const name = await BluetoothReceiver.getDeviceName();
-      setDeviceName(name);
-
       // ── Event listeners ───────────────────────────────────────────────────
 
       // OBEX path: someone is trying to push — show Accept / Decline in app
@@ -124,6 +155,7 @@ export default function BluetoothScreen({ navigation, route, updateAppState }: P
         setIncomingName(e.name);
         setTotalBytes(e.totalBytes);
         setProgress(0);
+        updateAppState({ btProgress: 0 });
         progressAnim.setValue(0);
         setStageSync('incoming');
       }));
@@ -141,9 +173,13 @@ export default function BluetoothScreen({ navigation, route, updateAppState }: P
         setStageSync('receiving');
       }));
 
-      // Progress from OBEX server
+      // Progress from OBEX server — also published to shared appState since
+      // PrintOptions (not this screen) is what's actually visible once a
+      // customer taps Accept; it reads btProgress to show a real bar instead
+      // of a generic "receiving" spinner.
       subsRef.current.push(BluetoothReceiver.onFileProgress(e => {
         setProgress(e.progress);
+        updateAppState({ btProgress: e.progress });
         Animated.timing(progressAnim, {
           toValue: e.progress,
           duration: 200,
@@ -161,10 +197,7 @@ export default function BluetoothScreen({ navigation, route, updateAppState }: P
           try {
             const ext = file.name.split('.').pop()?.toLowerCase();
             const mime = ext === 'png' ? 'image/png' : 'image/jpeg';
-            const base64 = await FileSystem.readAsStringAsync(file.uri, {
-              encoding: FileSystem.EncodingType.Base64,
-            });
-            updateAppState({ photo2x2Upload: { base64, mimeType: mime } });
+            updateAppState({ photo2x2Upload: { uri: file.uri, mimeType: mime } });
             setTimeout(() => navigation.navigate('Photo2x2'), 800);
           } catch (_) {
             Alert.alert('Error', 'Could not read received photo.');
@@ -200,23 +233,43 @@ export default function BluetoothScreen({ navigation, route, updateAppState }: P
       }));
 
       await BluetoothReceiver.startWatching();
-      await BluetoothReceiver.requestDiscoverable(300);
+      // Read the device name back only now — startWatching() is what renames
+      // the adapter to "EPrint Bluetooth". Reading it earlier (before that
+      // rename applies) picks up the OS default name instead, e.g. right
+      // after Bluetooth was power-cycled back on, some devices reset the
+      // adapter's friendly name to the phone model until renamed again.
+      const name = await BluetoothReceiver.getDeviceName();
+      setDeviceName(name);
+      // Only prompt for visibility once — if a prior visit already made the
+      // adapter discoverable (requested with an indefinite duration and the
+      // radio left on), skip re-showing the OS consent dialog.
+      const alreadyDiscoverable = await BluetoothReceiver.isDiscoverable();
+      if (!alreadyDiscoverable) {
+        await BluetoothReceiver.requestDiscoverable(0);
+      }
       setStageSync('waiting');
+      // requestDiscoverable() only shows Android's own consent popup — it
+      // doesn't confirm the tap happened. Verify for real, and keep polling
+      // while on this screen so we notice if it was never answered (or is
+      // dismissed later), instead of just trusting the OS call succeeded.
+      checkVisibility();
 
     } catch (e: any) {
       setErrorMsg(e?.message ?? 'Bluetooth setup failed.');
       setStageSync('error');
     }
-  }, [setStageSync]);
+  }, [setStageSync, checkVisibility]);
 
   useEffect(() => {
     init();
     return () => {
       subsRef.current.forEach(s => s.remove());
+      // Stop the app's own file-accept service on exit — actual file
+      // transfers still require walking through this screen's Accept UI.
+      // The radio itself is left on/discoverable (by user choice) so the
+      // OS "make visible" consent dialog only has to be granted once
+      // instead of every time this screen is reopened.
       BluetoothReceiver.stopWatching().catch(() => {});
-      // Security: only radiate/be discoverable while this screen is open —
-      // turn Bluetooth back off the moment the kiosk leaves it.
-      BluetoothReceiver.disableBluetooth().catch(() => {});
     };
   }, [init]);
 
@@ -236,6 +289,7 @@ export default function BluetoothScreen({ navigation, route, updateAppState }: P
                  : 'application/octet-stream';
       updateAppState({
         btReceiving: true,
+        btProgress: 0,
         selectedFiles: [{ name: incomingName, uri: '', size: totalBytes, type: mime }],
       });
       navigation.navigate('PrintOptions');
@@ -315,16 +369,38 @@ export default function BluetoothScreen({ navigation, route, updateAppState }: P
                   <BtIcon size={56} color={T.navy} />
                 </Animated.View>
                 <Text style={styles.statusTitle}>Waiting for file...</Text>
-                <Text style={styles.statusSub}>This device is visible as:</Text>
-                <View style={styles.nameBadge}>
-                  <Text style={styles.nameBadgeText}>{deviceName}</Text>
-                </View>
-                <View style={styles.infoBox}>
-                  <Text style={styles.infoText}>
-                    📡  Send a file to <Text style={{ fontWeight: '800' }}>{deviceName}</Text> and an Accept prompt will appear here.
-                    {'  '}First time pairing with a phone? Just confirm the code shown — the kiosk accepts it automatically.
-                  </Text>
-                </View>
+
+                {visible === false ? (
+                  <>
+                    <Text style={[styles.statusSub, { fontWeight: '800', color: T.danger }]}>
+                      Not visible to nearby devices yet
+                    </Text>
+                    <View style={[styles.infoBox, { borderColor: 'rgba(239,68,68,0.35)', backgroundColor: 'rgba(239,68,68,0.06)' }]}>
+                      <Text style={styles.infoText}>
+                        Android needs someone to tap <Text style={{ fontWeight: '800' }}>Allow</Text> on
+                        its own "Make this device visible?" popup before other devices can find it in a scan.
+                        Already-paired devices can still connect — new ones (like a laptop scanning for
+                        the first time) can't see it until that's granted.
+                      </Text>
+                    </View>
+                    <TouchableOpacity style={styles.acceptBtn} onPress={makeVisible}>
+                      <Text style={styles.acceptBtnText}>Make Visible</Text>
+                    </TouchableOpacity>
+                  </>
+                ) : (
+                  <>
+                    <Text style={styles.statusSub}>This device is visible as:</Text>
+                    <View style={styles.nameBadge}>
+                      <Text style={styles.nameBadgeText}>{deviceName}</Text>
+                    </View>
+                    <View style={styles.infoBox}>
+                      <Text style={styles.infoText}>
+                        📡  Send a file to <Text style={{ fontWeight: '800' }}>{deviceName}</Text> and an Accept prompt will appear here.
+                        {'  '}First time pairing with a phone? A one-time "Pair with..." prompt may appear on this screen — just tap Pair. Not needed again for that phone.
+                      </Text>
+                    </View>
+                  </>
+                )}
               </>
             )}
 
@@ -472,17 +548,13 @@ function IndeterminateBar() {
 
 // ── Bluetooth icon ─────────────────────────────────────────────────────────────
 function BtIcon({ size, color }: { size: number; color: string }) {
-  const w = size * 0.42;
-  const h = size * 0.72;
-  const t = 2.5;
   return (
-    <View style={{ width: size, height: size, alignItems: 'center', justifyContent: 'center' }}>
-      <View style={{ position: 'absolute', width: t, height: h, backgroundColor: color, borderRadius: t }} />
-      <View style={{ position: 'absolute', width: w, height: t, backgroundColor: color, borderRadius: t, top: size * 0.14, right: size * 0.5 - t / 2, transform: [{ rotate: '45deg' }, { translateX: w / 2 }] }} />
-      <View style={{ position: 'absolute', width: w, height: t, backgroundColor: color, borderRadius: t, top: size * 0.14, left: size * 0.5 - t / 2, transform: [{ rotate: '-45deg' }, { translateX: -w / 2 }] }} />
-      <View style={{ position: 'absolute', width: w, height: t, backgroundColor: color, borderRadius: t, bottom: size * 0.14, right: size * 0.5 - t / 2, transform: [{ rotate: '-45deg' }, { translateX: w / 2 }] }} />
-      <View style={{ position: 'absolute', width: w, height: t, backgroundColor: color, borderRadius: t, bottom: size * 0.14, left: size * 0.5 - t / 2, transform: [{ rotate: '45deg' }, { translateX: -w / 2 }] }} />
-    </View>
+    <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+      <Path
+        d="M17.71 7.71L12 2h-1v7.59L6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 11 14.41V22h1l5.71-5.71-4.3-4.29 4.3-4.29zM13 5.83l1.88 1.88L13 9.59V5.83zm1.88 10.46L13 18.17v-3.76l1.88 1.88z"
+        fill={color}
+      />
+    </Svg>
   );
 }
 

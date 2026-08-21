@@ -15,6 +15,8 @@ import android.graphics.Paint
 import android.graphics.pdf.PdfDocument
 import android.graphics.pdf.PdfRenderer
 import android.hardware.usb.*
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
@@ -25,6 +27,7 @@ import android.os.CancellationSignal
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.util.Log
 import android.print.PageRange
 import android.print.PrintAttributes
 import android.print.PrintDocumentAdapter
@@ -61,6 +64,8 @@ class PrintNetworkOptions : Record {
 
 class UsbPrinterModule : Module() {
 
+    private val INK_TAG = "EPrintInk"
+
     private var usbDevice: UsbDevice? = null
     private var usbConnection: UsbDeviceConnection? = null
     private var bulkOutEndpoint: UsbEndpoint? = null
@@ -83,6 +88,8 @@ class UsbPrinterModule : Module() {
 
     override fun definition() = ModuleDefinition {
         Name("UsbPrinter")
+
+        Events("onPrintProgress")
 
         // ── findPrinter ─────────────────────────────────────────────────
         AsyncFunction("findPrinter") { promise: Promise ->
@@ -512,6 +519,7 @@ class UsbPrinterModule : Module() {
 
                     promise.resolve("file://${tmp.absolutePath}")
                 } catch (e: Exception) {
+                    Log.w("UsbPrinter", "renderPageToImage failed for uri=$uri page=$pageIndex: ${e.javaClass.simpleName}: ${e.message}")
                     promise.reject("RENDER_ERROR", e.message ?: "Failed to render page", e)
                 }
             }.start()
@@ -521,8 +529,12 @@ class UsbPrinterModule : Module() {
         AsyncFunction("getPageCount") { uri: String, promise: Promise ->
             try {
                 val ctx = appContext.reactContext ?: return@AsyncFunction promise.resolve(1)
+                val file = if (uri.startsWith("file://")) java.io.File(uri.removePrefix("file://")) else null
+                if (file != null) {
+                    Log.d("UsbPrinter", "getPageCount: uri=$uri exists=${file.exists()} size=${file.length()}")
+                }
                 val pfd = if (uri.startsWith("file://"))
-                    ParcelFileDescriptor.open(java.io.File(uri.removePrefix("file://")), ParcelFileDescriptor.MODE_READ_ONLY)
+                    ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
                 else
                     ctx.contentResolver.openFileDescriptor(Uri.parse(uri), "r")
                         ?: return@AsyncFunction promise.resolve(1)
@@ -531,7 +543,8 @@ class UsbPrinterModule : Module() {
                 renderer.close(); pfd.close()
                 promise.resolve(count)
             } catch (e: Exception) {
-                promise.resolve(1)
+                Log.w("UsbPrinter", "getPageCount failed for uri=$uri: ${e.javaClass.simpleName}: ${e.message}")
+                promise.reject("PAGECOUNT_ERROR", e.message ?: "Failed to open file", e)
             }
         }
 
@@ -592,14 +605,25 @@ class UsbPrinterModule : Module() {
                                     throw Exception("Unsupported mime type: $mimeType")
                             }
 
+                            // Single IPP job with the "copies" attribute — the printer's
+                            // own engine handles duplication internally (no repeated
+                            // network round-trip / job-negotiation per copy), matching
+                            // how a normal desktop print driver sends a multi-copy job.
+                            // Previously this looped and sent one full job per copy
+                            // purely so each copy's completion could be reported to JS
+                            // individually — that traded a lot of speed for a "3 of 5
+                            // copies" live counter, which user feedback says isn't
+                            // worth it (reported as printing "pausing" between copies).
+                            val effectiveCopies = if (copies < 1) 1 else copies
                             sendIppPrintJob(
                                 httpUrl        = httpUrl,
                                 printerUri     = printerUri,
                                 documentBytes  = pdfBytes,
                                 documentFormat = "application/pdf",
-                                copies         = copies,
+                                copies         = effectiveCopies,
                                 color          = color
                             )
+                            sendEvent("onPrintProgress", mapOf("copy" to effectiveCopies, "totalCopies" to effectiveCopies))
                         }
                         else -> {
                             // JPEG/PWG raster: one page rendered, encoded, sent and freed
@@ -626,7 +650,7 @@ class UsbPrinterModule : Module() {
                                 else
                                     pageIndices.filter { it < renderer.pageCount }
 
-                                repeat(effectiveCopies) {
+                                repeat(effectiveCopies) { copyIdx ->
                                     for (idx in indices) {
                                         val page = renderer.openPage(idx)
                                         val bmp  = Bitmap.createBitmap(pageW, pageH, Bitmap.Config.ARGB_8888)
@@ -637,13 +661,15 @@ class UsbPrinterModule : Module() {
                                         sendSinglePageJob(httpUrl, printerUri, bmp, dpi, chosenFormat, color)
                                         bmp.recycle()
                                     }
+                                    sendEvent("onPrintProgress", mapOf("copy" to copyIdx + 1, "totalCopies" to effectiveCopies))
                                 }
                                 renderer.close(); pfd.close()
                             } else {
-                                repeat(effectiveCopies) {
+                                repeat(effectiveCopies) { copyIdx ->
                                     val bmp = loadImageBitmap(ctx, uri, pageW, pageH)
                                     sendSinglePageJob(httpUrl, printerUri, bmp, dpi, chosenFormat, color)
                                     bmp.recycle()
+                                    sendEvent("onPrintProgress", mapOf("copy" to copyIdx + 1, "totalCopies" to effectiveCopies))
                                 }
                             }
                         }
@@ -767,6 +793,286 @@ class UsbPrinterModule : Module() {
                 }
             }.start()
         }
+
+        // Standard IPP/PWG marker attributes — most inkjets/lasers with a web
+        // config page also expose these over IPP. Many budget printers report
+        // nothing at all, which is a legitimate "unsupported" result, not an error.
+        // Tries IPP marker-levels first (standard for printers that support it),
+        // then falls back to SNMP's Printer-MIB marker-supplies table — many
+        // budget/ink-tank printers (this app was built against an Epson L6370)
+        // don't populate IPP marker-levels at all but do answer SNMP, since
+        // that's the older/more universally-implemented protocol for it.
+        AsyncFunction("getInkLevels") { host: String, port: Int, promise: Promise ->
+            Thread {
+                Log.d(INK_TAG, "getInkLevels: host=$host port=$port")
+                var ippNote = "not attempted"
+                try {
+                    val ippMarkers = tryIppInkLevels(host, port)
+                    Log.d(INK_TAG, "IPP markers found: ${ippMarkers.size} -> $ippMarkers")
+                    if (ippMarkers.isNotEmpty()) {
+                        promise.resolve(mapOf("supported" to true, "markers" to ippMarkers, "source" to "ipp"))
+                        return@Thread
+                    }
+                    ippNote = "printer answered but reported no marker-levels attribute"
+                } catch (e: Exception) {
+                    ippNote = "${e.javaClass.simpleName}: ${e.message}"
+                    Log.d(INK_TAG, "IPP attempt threw: $ippNote", e)
+                }
+
+                var snmpNote = "not attempted"
+                try {
+                    val snmpResult = trySnmpInkLevels(host)
+                    Log.d(INK_TAG, "SNMP rowsSeen=${snmpResult.rowsSeen} markers=${snmpResult.markers}")
+                    if (snmpResult.markers.isNotEmpty()) {
+                        promise.resolve(mapOf("supported" to true, "markers" to snmpResult.markers, "source" to "snmp"))
+                        return@Thread
+                    }
+                    snmpNote = if (snmpResult.rowsSeen == 0)
+                        "no response on UDP 161 — SNMP agent may be off/unreachable"
+                    else
+                        "agent answered (${snmpResult.rowsSeen} supply row(s)) but none had a measurable level"
+                } catch (e: Exception) {
+                    snmpNote = "${e.javaClass.simpleName}: ${e.message}"
+                    Log.d(INK_TAG, "SNMP attempt threw: $snmpNote", e)
+                }
+
+                Log.d(INK_TAG, "getInkLevels FAILED — IPP: $ippNote. SNMP: $snmpNote.")
+                promise.resolve(mapOf(
+                    "supported" to false,
+                    "markers" to emptyList<Any>(),
+                    "reason" to "IPP: $ippNote. SNMP: $snmpNote."
+                ))
+            }.start()
+        }
+    }
+
+    private fun tryIppInkLevels(host: String, port: Int): List<Map<String, Any>> {
+        val httpUrl    = "https://$host:$port/ipp/print"
+        val printerUri = "ipp://$host:$port/ipp/print"
+        val request  = buildIppGetInkLevelsRequest(printerUri)
+        val response = postIpp(httpUrl, request)
+        val status   = parseIppStatus(response)
+        if (status >= 0x0400) return emptyList()
+
+        val names  = parseIppAttributeValues(response, "marker-names")
+        val colors = parseIppAttributeValues(response, "marker-colors")
+        val types  = parseIppAttributeValues(response, "marker-types")
+        val levels = parseIppIntegerAttributeValues(response, "marker-levels")
+        if (levels.isEmpty()) return emptyList()
+
+        return levels.indices.map { i ->
+            mapOf(
+                "name"  to (names.getOrNull(i) ?: "Marker ${i + 1}"),
+                "color" to (colors.getOrNull(i) ?: "unknown"),
+                "type"  to (types.getOrNull(i) ?: "unknown"),
+                "level" to levels[i],
+            )
+        }
+    }
+
+    // ── SNMP (Printer-MIB prtMarkerSupplies table) ──────────────────────────
+    // Minimal hand-rolled SNMPv1 GetNext client — just enough BER/ASN.1 to walk
+    // one MIB subtree. No third-party SNMP library exists for Android, and the
+    // protocol itself is simple enough (a handful of TLV types) to implement
+    // directly rather than pull in a dependency for it.
+
+    private data class SnmpVarBind(val oid: String, val value: Any?, val errStatus: Int)
+    private data class Tlv(val tag: Int, val content: ByteArray, val nextPos: Int)
+
+    private fun berLength(len: Int): ByteArray {
+        if (len < 0x80) return byteArrayOf(len.toByte())
+        var l = len
+        val bytes = mutableListOf<Byte>()
+        while (l > 0) { bytes.add(0, (l and 0xFF).toByte()); l = l shr 8 }
+        return byteArrayOf((0x80 or bytes.size).toByte()) + bytes.toByteArray()
+    }
+
+    private fun berTlv(tag: Int, content: ByteArray): ByteArray =
+        byteArrayOf(tag.toByte()) + berLength(content.size) + content
+
+    private fun berInteger(value: Long): ByteArray =
+        berTlv(0x02, java.math.BigInteger.valueOf(value).toByteArray())
+
+    private fun encodeOidArc(value: Int): ByteArray {
+        if (value == 0) return byteArrayOf(0)
+        val chunks = mutableListOf<Int>()
+        var v = value
+        while (v > 0) { chunks.add(0, v and 0x7F); v = v ushr 7 }
+        for (i in 0 until chunks.size - 1) chunks[i] = chunks[i] or 0x80
+        return ByteArray(chunks.size) { chunks[it].toByte() }
+    }
+
+    private fun berOid(oid: String): ByteArray {
+        val parts = oid.split(".").map { it.toInt() }
+        val out = ByteArrayOutputStream()
+        out.write(encodeOidArc(parts[0] * 40 + parts[1]))
+        for (i in 2 until parts.size) out.write(encodeOidArc(parts[i]))
+        return berTlv(0x06, out.toByteArray())
+    }
+
+    private fun decodeOid(content: ByteArray): String {
+        if (content.isEmpty()) return ""
+        val first = content[0].toInt() and 0xFF
+        val parts = mutableListOf(first / 40, first % 40)
+        var value = 0
+        for (i in 1 until content.size) {
+            val b = content[i].toInt() and 0xFF
+            value = (value shl 7) or (b and 0x7F)
+            if (b and 0x80 == 0) { parts.add(value); value = 0 }
+        }
+        return parts.joinToString(".")
+    }
+
+    private fun parseTlv(data: ByteArray, pos: Int): Tlv {
+        val tag = data[pos].toInt() and 0xFF
+        var p = pos + 1
+        var len = data[p].toInt() and 0xFF
+        p += 1
+        if (len and 0x80 != 0) {
+            val numBytes = len and 0x7F
+            len = 0
+            for (i in 0 until numBytes) { len = (len shl 8) or (data[p].toInt() and 0xFF); p += 1 }
+        }
+        val content = data.copyOfRange(p, p + len)
+        return Tlv(tag, content, p + len)
+    }
+
+    private fun buildSnmpGetNextPacket(oid: String, requestId: Int, community: String): ByteArray {
+        val version   = berInteger(0) // SNMPv1
+        val comm      = berTlv(0x04, community.toByteArray(Charsets.US_ASCII))
+        val reqId     = berInteger(requestId.toLong())
+        val errStatus = berInteger(0)
+        val errIndex  = berInteger(0)
+        val varBind     = berTlv(0x30, berOid(oid) + berTlv(0x05, ByteArray(0))) // name + NULL value
+        val varBindList = berTlv(0x30, varBind)
+        val pdu = berTlv(0xA1, reqId + errStatus + errIndex + varBindList) // GetNextRequest-PDU
+        return berTlv(0x30, version + comm + pdu)
+    }
+
+    private fun parseSnmpGetNextResponse(data: ByteArray): SnmpVarBind? {
+        try {
+            val seq = parseTlv(data, 0)
+            var ip = 0
+            val version = parseTlv(seq.content, ip); ip = version.nextPos
+            val community = parseTlv(seq.content, ip); ip = community.nextPos
+            val pdu = parseTlv(seq.content, ip)
+            if (pdu.tag != 0xA2) return null // GetResponse-PDU
+            var pp = 0
+            val reqIdTlv = parseTlv(pdu.content, pp); pp = reqIdTlv.nextPos
+            val errStatusTlv = parseTlv(pdu.content, pp); pp = errStatusTlv.nextPos
+            val errIndexTlv = parseTlv(pdu.content, pp); pp = errIndexTlv.nextPos
+            val varBindList = parseTlv(pdu.content, pp)
+            val varBind = parseTlv(varBindList.content, 0)
+            var vp = 0
+            val nameTlv = parseTlv(varBind.content, vp); vp = nameTlv.nextPos
+            val valueTlv = parseTlv(varBind.content, vp)
+            val oidStr = decodeOid(nameTlv.content)
+            val errStatusVal = java.math.BigInteger(
+                if (errStatusTlv.content.isEmpty()) byteArrayOf(0) else errStatusTlv.content
+            ).toInt()
+            val value: Any? = when (valueTlv.tag) {
+                0x02 -> java.math.BigInteger(
+                    if (valueTlv.content.isEmpty()) byteArrayOf(0) else valueTlv.content
+                ).toLong()
+                0x04 -> String(valueTlv.content, Charsets.ISO_8859_1)
+                else -> null
+            }
+            return SnmpVarBind(oidStr, value, errStatusVal)
+        } catch (e: Exception) {
+            return null
+        }
+    }
+
+    /** Walks the standard Printer-MIB prtMarkerSuppliesTable (1.3.6.1.2.1.43.11.1.1)
+     *  via SNMPv1 GetNext, community "public" (the near-universal read-only default
+     *  printers ship with). Column 6 = description, 8 = max capacity, 9 = level. */
+    /** One GetNext round trip with its own retries — UDP has no delivery guarantee,
+     *  and a single dropped packet shouldn't throw away every row already walked. */
+    private fun snmpGetNextWithRetry(
+        socket: java.net.DatagramSocket, addr: java.net.InetAddress,
+        oid: String, requestId: Int, community: String, attempts: Int = 3
+    ): SnmpVarBind? {
+        repeat(attempts) {
+            try {
+                val packet = buildSnmpGetNextPacket(oid, requestId, community)
+                socket.send(java.net.DatagramPacket(packet, packet.size, addr, 161))
+                val buf = ByteArray(1500)
+                val recvPacket = java.net.DatagramPacket(buf, buf.size)
+                socket.receive(recvPacket)
+                val resp = parseSnmpGetNextResponse(recvPacket.data.copyOfRange(0, recvPacket.length))
+                if (resp != null) return resp
+            } catch (_: Exception) {
+                // timeout or transient I/O error — fall through and retry
+            }
+        }
+        return null
+    }
+
+    private data class SnmpInkResult(val markers: List<Map<String, Any>>, val rowsSeen: Int)
+
+    private fun trySnmpInkLevels(host: String, community: String = "public", timeoutMs: Int = 1500): SnmpInkResult {
+        val baseOid = "1.3.6.1.2.1.43.11.1.1"
+        val rows = mutableMapOf<String, MutableMap<String, Any>>()
+        val socket = java.net.DatagramSocket()
+        // Same reasoning as postIpp — bind this socket to WiFi explicitly so
+        // an always-on VPN can't swallow SNMP packets meant for a local printer.
+        currentWifiNetwork()?.let { try { it.bindSocket(socket) } catch (_: Exception) {} }
+        socket.soTimeout = timeoutMs
+        try {
+            val addr = java.net.InetAddress.getByName(host)
+            var currentOid = baseOid
+            var reqId = (System.currentTimeMillis() and 0xFFFF).toInt()
+            var iterations = 0
+            while (iterations < 300) {
+                iterations++
+                // A step that fails even after retries most likely means the agent
+                // is unreachable — stop walking but keep whatever was gathered so
+                // far rather than discarding it.
+                val resp = snmpGetNextWithRetry(socket, addr, currentOid, reqId, community) ?: break
+                if (resp.errStatus != 0) break
+                if (!resp.oid.startsWith("$baseOid.")) break // walked past the table
+
+                val rest = resp.oid.removePrefix("$baseOid.")
+                val dotIdx = rest.indexOf('.')
+                if (dotIdx < 0) { currentOid = resp.oid; reqId++; continue }
+                val col = rest.substring(0, dotIdx)
+                val rowKey = rest.substring(dotIdx + 1)
+                val row = rows.getOrPut(rowKey) { mutableMapOf() }
+                when (col) {
+                    "6" -> row["description"]  = resp.value?.toString() ?: ""
+                    "8" -> row["maxCapacity"]   = (resp.value as? Long) ?: -1L
+                    "9" -> row["level"]         = (resp.value as? Long) ?: -1L
+                }
+                currentOid = resp.oid
+                reqId++
+            }
+        } catch (_: Exception) {
+            // Whatever was collected before the failure is still worth returning.
+        } finally {
+            try { socket.close() } catch (_: Exception) {}
+        }
+
+        val markers = rows.values.mapNotNull { row ->
+            val level  = row["level"] as? Long ?: return@mapNotNull null
+            val maxCap = row["maxCapacity"] as? Long ?: -1L
+            // Printer-MIB (RFC 3805): negative prtMarkerSuppliesLevel values are
+            // sentinels ("other"/"unknown"/"present but not measurable"), never an
+            // actual quantity — must be excluded, not divided into a false ~0%.
+            val pct = when {
+                level < 0 -> return@mapNotNull null
+                maxCap > 0 -> ((level.toDouble() / maxCap.toDouble()) * 100).toInt().coerceIn(0, 100)
+                level in 0..100 -> level.toInt()
+                else -> return@mapNotNull null
+            }
+            val desc = (row["description"] as? String)?.trim()
+            mapOf(
+                "name"  to (if (desc.isNullOrBlank()) "Ink" else desc),
+                "color" to "unknown",
+                "type"  to "ink",
+                "level" to pct,
+            )
+        }
+        return SnmpInkResult(markers, rows.size)
     }
 
     // ── Page extraction helper ───────────────────────────────────────────
@@ -823,8 +1129,31 @@ class UsbPrinterModule : Module() {
 
     // ── Direct IPP helpers ───────────────────────────────────────────────
 
+    // Looks up WiFi fresh on every call rather than relying on a one-time
+    // process-wide bind (FileServer's bindWifiForLocalTraffic) — that binding
+    // can go stale (WiFi re-associates with a new netId, e.g. after a DHCP
+    // renewal) without this module knowing, silently falling back to
+    // whatever the OS default network is (an always-on VPN like Tailscale),
+    // which can't reach a printer/ESP32 on the local LAN.
+    private fun currentWifiNetwork(): android.net.Network? {
+        return try {
+            val ctx = appContext.reactContext ?: return null
+            val cm = ctx.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return null
+            cm.allNetworks.firstOrNull { net ->
+                val caps = cm.getNetworkCapabilities(net)
+                caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
     private fun postIpp(httpUrl: String, requestBytes: ByteArray): ByteArray {
-        val conn = java.net.URL(httpUrl).openConnection() as HttpsURLConnection
+        val url = java.net.URL(httpUrl)
+        // Open this specific connection over WiFi, bypassing whatever the
+        // process-wide default network currently is — see currentWifiNetwork().
+        val wifi = currentWifiNetwork()
+        val conn = (if (wifi != null) wifi.openConnection(url) else url.openConnection()) as HttpsURLConnection
 
         // Trust the printer's self-signed certificate
         val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
@@ -985,6 +1314,64 @@ class UsbPrinterModule : Module() {
 
     private fun parseSupportedDocumentFormats(response: ByteArray): Set<String> =
         parseIppAttributeValues(response, "document-format-supported").toSet()
+
+    /** Same attribute walk as parseIppAttributeValues, but reads each value as a
+     *  big-endian 32-bit IPP "integer" instead of UTF-8 text — needed for
+     *  marker-levels, which is the percentage-remaining value per marker. */
+    private fun parseIppIntegerAttributeValues(response: ByteArray, attrName: String): List<Int> {
+        val values = mutableListOf<Int>()
+        if (response.size < 8) return values
+        var pos = 8
+        var lastAttrName = ""
+        while (pos < response.size) {
+            val tag = response[pos].toInt() and 0xFF
+            pos += 1
+            if (tag == 0x03) break
+            if (tag < 0x10) continue
+
+            if (pos + 2 > response.size) break
+            val nameLen = ((response[pos].toInt() and 0xFF) shl 8) or (response[pos + 1].toInt() and 0xFF)
+            pos += 2
+            val name = if (nameLen > 0) {
+                val n = String(response, pos, nameLen, Charsets.UTF_8)
+                pos += nameLen
+                lastAttrName = n
+                n
+            } else lastAttrName
+
+            if (pos + 2 > response.size) break
+            val valueLen = ((response[pos].toInt() and 0xFF) shl 8) or (response[pos + 1].toInt() and 0xFF)
+            pos += 2
+            if (pos + valueLen > response.size) break
+            if (name == attrName && valueLen == 4) {
+                val v = ((response[pos].toInt() and 0xFF) shl 24) or
+                        ((response[pos + 1].toInt() and 0xFF) shl 16) or
+                        ((response[pos + 2].toInt() and 0xFF) shl 8) or
+                        (response[pos + 3].toInt() and 0xFF)
+                values.add(v)
+            }
+            pos += valueLen
+        }
+        return values
+    }
+
+    private fun buildIppGetInkLevelsRequest(printerUri: String): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write(0x01); out.write(0x01)          // version 1.1
+        out.write(0x00); out.write(0x0B)          // operation: Get-Printer-Attributes
+        out.write(0x00); out.write(0x00); out.write(0x00); out.write(0x01) // request-id: 1
+
+        out.write(0x01) // operation-attributes-tag
+        ippAttrStr(out, 0x47, "attributes-charset",          "utf-8")
+        ippAttrStr(out, 0x48, "attributes-natural-language", "en")
+        ippAttrStr(out, 0x45, "printer-uri",                 printerUri)
+        ippAttrStrList(out, 0x44, "requested-attributes", listOf(
+            "marker-names", "marker-colors", "marker-types", "marker-levels",
+        ))
+
+        out.write(0x03) // end-of-attributes-tag
+        return out.toByteArray()
+    }
 
     private fun readAllBytes(ctx: Context, uri: String): ByteArray {
         val stream = if (uri.startsWith("file://"))
@@ -1448,6 +1835,20 @@ class UsbPrinterModule : Module() {
         out.write(n)
         out.write((v.size shr 8) and 0xFF); out.write(v.size and 0xFF)
         out.write(v)
+    }
+
+    /** Writes a 1setOf attribute — the first value carries the name, later values in
+     *  the same set repeat the tag with a zero-length name, per the IPP encoding spec. */
+    private fun ippAttrStrList(out: ByteArrayOutputStream, tag: Int, name: String, values: List<String>) {
+        values.forEachIndexed { i, value ->
+            val n = if (i == 0) name.toByteArray(Charsets.UTF_8) else ByteArray(0)
+            val v = value.toByteArray(Charsets.UTF_8)
+            out.write(tag)
+            out.write((n.size shr 8) and 0xFF); out.write(n.size and 0xFF)
+            out.write(n)
+            out.write((v.size shr 8) and 0xFF); out.write(v.size and 0xFF)
+            out.write(v)
+        }
     }
 
     private fun ippAttrInt(out: ByteArrayOutputStream, name: String, value: Int) {

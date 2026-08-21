@@ -25,6 +25,7 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.view.PixelCopy
 import java.io.ByteArrayOutputStream
+import androidx.core.content.ContextCompat
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import expo.modules.kotlin.Promise
@@ -34,6 +35,11 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.net.ServerSocket
 import java.net.URLDecoder
+import java.security.KeyStore
+import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLServerSocket
+import javax.net.ssl.SSLServerSocketFactory
 
 class FileServerModule : Module() {
 
@@ -43,6 +49,7 @@ class FileServerModule : Module() {
     @Volatile private var serverSocket: ServerSocket? = null
     @Volatile private var running = false
     @Volatile private var sessionToken = ""
+    @Volatile private var wifiBindCallback: ConnectivityManager.NetworkCallback? = null
 
     // ── Admin HTTP server (remote dashboard, e.g. from admin's phone) ─────────
     // The socket thread blocks on a per-request latch while JS (which owns all
@@ -60,6 +67,7 @@ class FileServerModule : Module() {
     private val pendingAdminRequests = java.util.concurrent.ConcurrentHashMap<String, PendingAdminRequest>()
 
     private var hotspotReservation: WifiManager.LocalOnlyHotspotReservation? = null
+    private var smsReceiver: android.content.BroadcastReceiver? = null
 
     // ── Camera state ──────────────────────────────────────────────────────────
     private var cameraDevice: CameraDevice? = null
@@ -83,10 +91,32 @@ class FileServerModule : Module() {
     // ── Camera HTTP server (separate from file-upload server) ─────────────────
     @Volatile private var camServerSocket: ServerSocket? = null
     @Volatile private var camServerRunning = false
+    // TLS mirror of the camera server, for remote (phone) access only — the
+    // in-app WebView keeps using the plain camServerSocket above via
+    // 127.0.0.1, since react-native-webview has no way to trust our
+    // self-signed cert. A phone browser needs both the admin page AND this
+    // to be HTTPS, or getUserMedia() (mic) is blocked and/or fetches to this
+    // origin are blocked as mixed content once the admin page is HTTPS.
+    @Volatile private var camServerSocketTls: ServerSocket? = null
+    private val CAMERA_TLS_PORT = 8444
+
+    // ── Self-signed TLS (local kiosk network only — see server_keystore.p12) ──
+    private val KEYSTORE_PASSWORD = "eprintkiosk123".toCharArray()
+    private fun buildSslServerSocketFactory(ctx: Context): SSLServerSocketFactory {
+        val ks = KeyStore.getInstance("PKCS12")
+        ctx.resources.openRawResource(R.raw.server_keystore).use { ins ->
+            ks.load(ins, KEYSTORE_PASSWORD)
+        }
+        val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
+        kmf.init(ks, KEYSTORE_PASSWORD)
+        val sslContext = SSLContext.getInstance("TLS")
+        sslContext.init(kmf.keyManagers, null, null)
+        return sslContext.serverSocketFactory
+    }
 
     override fun definition() = ModuleDefinition {
         Name("FileServer")
-        Events("onFileReceived", "onProgress", "onError", "onRemotePrint", "onAdminRequest")
+        Events("onFileReceived", "onProgress", "onError", "onRemotePrint", "onAdminRequest", "onSmsCommand")
 
         // ── Start HTTP server with session token ──────────────────────────
         AsyncFunction("start") { port: Int, token: String, promise: Promise ->
@@ -132,6 +162,13 @@ class FileServerModule : Module() {
                     adminRunning = false
                     try { adminServerSocket?.close() } catch (_: Exception) {}
 
+                    // HTTPS (self-signed) — required so a phone browser treats this
+                    // page as a secure origin, which is what unlocks getUserMedia()
+                    // for the "Speak to Kiosk" mic feature. Plain HTTP silently
+                    // blocks that browser API entirely on both Safari and Chrome.
+                    val ctx = appContext.reactContext ?: throw Exception("No context")
+                    val sslFactory = buildSslServerSocketFactory(ctx)
+
                     // Plain ServerSocket(port) doesn't set SO_REUSEADDR, so a rapid
                     // stop/start of the same port (every JS reload during dev calls
                     // this again) can transiently fail with EADDRINUSE while the OS
@@ -141,7 +178,7 @@ class FileServerModule : Module() {
                     for (attempt in 1..10) {
                         var socket: ServerSocket? = null
                         try {
-                            socket = ServerSocket()
+                            socket = sslFactory.createServerSocket()
                             socket.reuseAddress = true
                             socket.bind(java.net.InetSocketAddress(port))
                             adminServerSocket = socket
@@ -209,6 +246,19 @@ class FileServerModule : Module() {
                 hotspotReservation = null
 
                 val hotspotPass = generatePassword()
+
+                // The QR-upload HTTP server (JS starts it right after this call
+                // resolves) needs to reach phones on the hotspot's own AP subnet
+                // (e.g. 192.168.49.x) — a subnet the process-wide WiFi binding
+                // from bindWifiForLocalTraffic() knows nothing about, since that
+                // pins every socket's routing to the *station* WiFi network
+                // object, not the AP interface the hotspot brings up. Release the
+                // binding while the hotspot is active so normal system routing
+                // (which does have a direct route to the AP subnet) handles the
+                // upload server's traffic; stopHotspot() re-establishes it for
+                // printer/ESP32 traffic once the hotspot goes away.
+                val cmForRelease = ctx.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                releaseWifiBinding(cmForRelease)
 
                 val callback = object : WifiManager.LocalOnlyHotspotCallback() {
                     override fun onStarted(reservation: WifiManager.LocalOnlyHotspotReservation) {
@@ -321,11 +371,82 @@ class FileServerModule : Module() {
                 } catch (e: Exception) {
                     Log.e(WIFI_TAG, "requestNetwork() threw", e)
                 }
+                // Re-pin the process to WiFi for printer/ESP32 traffic now that
+                // the hotspot (and its AP subnet) is going away — mirrors
+                // bindWifiForLocalTraffic()'s own binding logic so this stays
+                // correct even if Tailscale is the OS default network.
+                establishWifiBinding(cm)
             } else {
                 Log.w(WIFI_TAG, "no ConnectivityManager — skipping reconnect nudge")
             }
 
             promise.resolve(true)
+        }
+
+        // ── Keep local-device traffic (printer, ESP32 cash acceptor) on WiFi ──
+        // An always-on VPN (Tailscale, set to route all traffic) becomes the
+        // OS's default network the instant it connects — after that, every
+        // *new* outbound connection this app makes, including ones aimed at a
+        // printer/ESP32 on the local LAN, goes out over the VPN tunnel instead
+        // of WiFi and times out, since those devices aren't reachable through
+        // Tailscale. bindProcessToNetwork() overrides the process-wide default
+        // for new outbound connections/DNS only — it has no effect on already-
+        // listening inbound sockets, so the admin HTTPS server stays reachable
+        // over Tailscale exactly as before. A persistent NetworkCallback keeps
+        // the binding correct across WiFi drops/reconnects/hotspot switches
+        // without needing JS to call this again. Idempotent — safe to call
+        // more than once (e.g. every app boot).
+        AsyncFunction("bindWifiForLocalTraffic") { promise: Promise ->
+            try {
+                val ctx = appContext.reactContext ?: throw Exception("No context")
+                val cm = ctx.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                establishWifiBinding(cm)
+                promise.resolve(true)
+            } catch (e: Exception) {
+                Log.e(WIFI_TAG, "bindWifiForLocalTraffic failed", e)
+                promise.resolve(false)
+            }
+        }
+
+        // ── Suggest the kiosk's known WiFi network for auto-reconnect ─────────
+        // requestNetwork() in establishWifiBinding() already nudges Android to
+        // keep retrying *whatever* WiFi network is already saved on the device
+        // (see project_wifi_auto_reconnect memory) — that's generic and works
+        // for any saved network. This goes one step further for the specific
+        // kiosk network: WifiNetworkSuggestion (Android 10+) tells the OS "this
+        // exact SSID+password is a network you should prefer/auto-join", which
+        // reinforces autojoin priority for it specifically. Non-privileged apps
+        // (this one isn't Device Owner — see project_mobilock_pro_device_owner)
+        // still can't force an *instant* silent connection; the OS's own
+        // background scan cadence still applies, so this doesn't beat the
+        // ~60-70s already verified — it just biases the OS toward this network
+        // over any other candidate. Idempotent — safe to call every boot; a
+        // stale suggestion for the same SSID is removed and replaced first.
+        AsyncFunction("suggestWifiNetwork") { ssid: String, password: String, promise: Promise ->
+            try {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                    promise.resolve(false); return@AsyncFunction
+                }
+                val ctx = appContext.reactContext ?: throw Exception("No context")
+                val wm = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+
+                val suggestion = android.net.wifi.WifiNetworkSuggestion.Builder()
+                    .setSsid(ssid)
+                    .setWpa2Passphrase(password)
+                    .build()
+
+                // Clear any previous suggestion(s) from this app first — addNetworkSuggestions
+                // treats a re-add of an equal suggestion as a no-op rather than an update, so
+                // this is how a changed password actually takes effect on a re-save.
+                try { wm.removeNetworkSuggestions(emptyList()) } catch (_: Exception) {}
+
+                val status = wm.addNetworkSuggestions(listOf(suggestion))
+                Log.d(WIFI_TAG, "suggestWifiNetwork: addNetworkSuggestions status=$status for ssid=$ssid")
+                promise.resolve(status == WifiManager.STATUS_NETWORK_SUGGESTIONS_SUCCESS)
+            } catch (e: Exception) {
+                Log.e(WIFI_TAG, "suggestWifiNetwork failed", e)
+                promise.resolve(false)
+            }
         }
 
         // ── Start MJPEG camera server ─────────────────────────────────────
@@ -349,6 +470,7 @@ class FileServerModule : Module() {
             try {
                 camServerRunning = false
                 try { camServerSocket?.close() } catch (_: Exception) {}
+                try { camServerSocketTls?.close() } catch (_: Exception) {}
                 stopCameraInternal()
                 mjpegClients.clear()
 
@@ -454,7 +576,8 @@ class FileServerModule : Module() {
                                         audioTrack?.play()
                                     } catch (_: Exception) {}
 
-                                    // Start HTTP server
+                                    // Start HTTP server — plain, used internally (127.0.0.1) by
+                                    // the in-app WebView, which can't trust our self-signed cert.
                                     Thread {
                                         try {
                                             camServerSocket = ServerSocket(port)
@@ -467,6 +590,29 @@ class FileServerModule : Module() {
                                             }
                                         } catch (e: Exception) {
                                             if (camServerRunning) rejectOnce("CAM_ERR", e.message ?: "Server error", e)
+                                        }
+                                    }.start()
+
+                                    // HTTPS mirror — for remote phone access only (matches the
+                                    // HTTPS admin page, avoids mixed-content blocking and lets
+                                    // the mic feature work). Best-effort: the plain listener
+                                    // above already resolved the promise, so a failure here
+                                    // just means no remote camera/mic, not a broken kiosk.
+                                    Thread {
+                                        try {
+                                            val sslCtx = appContext.reactContext
+                                            if (sslCtx != null) {
+                                                val tlsSocket = buildSslServerSocketFactory(sslCtx)
+                                                    .createServerSocket(CAMERA_TLS_PORT) as SSLServerSocket
+                                                camServerSocketTls = tlsSocket
+                                                while (camServerRunning) {
+                                                    val sock = try { tlsSocket.accept() }
+                                                               catch (_: Exception) { null } ?: continue
+                                                    Thread { handleCamRequest(sock) }.start()
+                                                }
+                                            }
+                                        } catch (e: Exception) {
+                                            Log.w(WIFI_TAG, "Cam: TLS listener failed to start: ${e.message}")
                                         }
                                     }.start()
                                 }
@@ -502,6 +648,8 @@ class FileServerModule : Module() {
             screenCaptureRunning = false
             try { camServerSocket?.close() } catch (_: Exception) {}
             camServerSocket = null
+            try { camServerSocketTls?.close() } catch (_: Exception) {}
+            camServerSocketTls = null
             stopCameraInternal()
             mjpegClients.clear()
             screenClients.clear()
@@ -648,6 +796,39 @@ class FileServerModule : Module() {
             }
         }
 
+        // ── Get tablet's Tailscale IP (100.x.x.x), if the Tailscale app is
+        // installed and connected — lets Remote Admin be reached from
+        // anywhere with internet (e.g. the tablet on cellular data), not
+        // just when the phone is on the same WiFi/hotspot.
+        //
+        // NOTE: this used to scan all interfaces for an IPv4 address in
+        // Tailscale's CGNAT range (100.64.0.0/10) — but on carriers that also
+        // use Carrier-Grade NAT in that exact RFC 6598 range for their own
+        // cellular data (observed with a PH carrier: the phone's own LTE
+        // interface got 100.106.34.198), that heuristic can pick the cellular
+        // interface's address instead of Tailscale's. Ask ConnectivityManager
+        // for the network actually tagged TRANSPORT_VPN instead — unambiguous
+        // regardless of what address range the VPN or the carrier happen to use.
+        AsyncFunction("getTailscaleIp") { promise: Promise ->
+            try {
+                val ctx = appContext.reactContext ?: throw Exception("No context")
+                val cm = ctx.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                val vpnNetwork = cm.allNetworks.firstOrNull { net ->
+                    cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+                }
+                val ip = vpnNetwork
+                    ?.let { cm.getLinkProperties(it) }
+                    ?.linkAddresses
+                    ?.map { it.address }
+                    ?.filterIsInstance<java.net.Inet4Address>()
+                    ?.firstOrNull()
+                    ?.hostAddress ?: "0.0.0.0"
+                promise.resolve(ip)
+            } catch (e: Exception) {
+                promise.resolve("0.0.0.0")
+            }
+        }
+
         // ── SMS alerts (ESP32/printer/jam/low-ink notifications) ────────────
         AsyncFunction("sendSms") { phoneNumber: String, message: String, promise: Promise ->
             try {
@@ -672,6 +853,56 @@ class FileServerModule : Module() {
                 Log.w(WIFI_TAG, "sendSms failed: ${e.javaClass.simpleName}: ${e.message}")
                 promise.reject("SMS_ERR", e.message ?: "Failed to send SMS", e)
             }
+        }
+
+        // Listens for incoming SMS so staff can text the kiosk short commands
+        // (SALES, INK LEVEL, REMOTE LINK, TAILSCALE) and get a reply back —
+        // JS owns the actual command matching/reply text, this just forwards
+        // raw messages.
+        AsyncFunction("startSmsListener") { promise: Promise ->
+            try {
+                val ctx = appContext.reactContext ?: throw Exception("No context")
+                if (smsReceiver != null) { promise.resolve(true); return@AsyncFunction }
+                val receiver = object : android.content.BroadcastReceiver() {
+                    override fun onReceive(context: Context, intent: android.content.Intent) {
+                        try {
+                            val messages = android.provider.Telephony.Sms.Intents.getMessagesFromIntent(intent)
+                            if (messages.isNullOrEmpty()) { Log.d(WIFI_TAG, "SMS receiver: no messages in intent"); return }
+                            val from = messages[0].originatingAddress
+                            if (from == null) { Log.d(WIFI_TAG, "SMS receiver: no originatingAddress"); return }
+                            val body = messages.joinToString("") { it.messageBody ?: "" }
+                            Log.d(WIFI_TAG, "SMS receiver: got message from $from")
+                            sendEvent("onSmsCommand", mapOf("from" to from, "body" to body))
+                        } catch (e: Exception) {
+                            Log.w(WIFI_TAG, "SMS receiver parse failed: ${e.message}")
+                        }
+                    }
+                }
+                // SMS_RECEIVED is a protected broadcast — only the system telephony
+                // process can ever send it, so exporting the receiver doesn't open
+                // it up to spoofing by other apps. Using RECEIVER_NOT_EXPORTED here
+                // silently dropped the broadcast on-device, so this deliberately
+                // does not follow the NOT_EXPORTED pattern used elsewhere in the app.
+                ContextCompat.registerReceiver(
+                    ctx, receiver,
+                    android.content.IntentFilter("android.provider.Telephony.SMS_RECEIVED"),
+                    ContextCompat.RECEIVER_EXPORTED,
+                )
+                smsReceiver = receiver
+                Log.d(WIFI_TAG, "SMS receiver registered")
+                promise.resolve(true)
+            } catch (e: Exception) {
+                Log.w(WIFI_TAG, "startSmsListener failed: ${e.message}")
+                promise.reject("SMS_LISTEN_ERR", e.message ?: "Could not start SMS listener", e)
+            }
+        }
+        AsyncFunction("stopSmsListener") { promise: Promise ->
+            try {
+                val ctx = appContext.reactContext
+                if (smsReceiver != null && ctx != null) ctx.unregisterReceiver(smsReceiver)
+            } catch (_: Exception) {}
+            smsReceiver = null
+            promise.resolve(true)
         }
     }
 
@@ -716,6 +947,51 @@ class FileServerModule : Module() {
             Log.d(WIFI_TAG, "Custom-SSID hotspot failed, falling back to system SSID: ${cause.javaClass.simpleName}: ${cause.message}")
             wm.startLocalOnlyHotspot(callback, Handler(Looper.getMainLooper()))
         }
+    }
+
+    // ── Process-wide WiFi network binding (see bindWifiForLocalTraffic) ───────
+    // Shared by the boot-time bind, and by startHotspot()/stopHotspot() which
+    // must release/restore it so the hotspot's own AP subnet stays reachable.
+    private fun establishWifiBinding(cm: ConnectivityManager) {
+        if (wifiBindCallback != null) return
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .build()
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                try { cm.bindProcessToNetwork(network) } catch (e: Exception) { Log.w(WIFI_TAG, "bindProcessToNetwork failed", e) }
+                Log.d(WIFI_TAG, "WiFi available -> process bound to it for local traffic")
+            }
+            override fun onLost(network: Network) {
+                // No WiFi left to bind to — release the binding so the process
+                // falls back to the system default (VPN/cellular). Nothing
+                // reachable on a LAN we're no longer connected to anyway.
+                try { cm.bindProcessToNetwork(null) } catch (_: Exception) {}
+                Log.d(WIFI_TAG, "WiFi lost -> released process network binding")
+            }
+        }
+        // requestNetwork() (not registerNetworkCallback()) is deliberate here:
+        // registerNetworkCallback() only *listens* for WiFi state and never
+        // prompts the OS to do anything — if the router gets power-cycled,
+        // the tablet would just sit there "disconnected" forever, needing a
+        // manual tap on the saved network in Android Settings to reconnect
+        // (reported 2026-08-21). requestNetwork() actively tells Android
+        // "keep a WiFi connection satisfied for as long as this is
+        // registered," which drives its own auto-reconnect/autojoin logic to
+        // keep retrying known networks in range instead of going idle after
+        // a drop. This call is made once at app boot and left registered for
+        // the app's entire lifetime (paired with releaseWifiBinding() only
+        // around the hotspot's brief active window), so "always try to stay
+        // on WiFi" holds continuously, not just right after a hotspot stops.
+        cm.requestNetwork(request, callback)
+        wifiBindCallback = callback
+    }
+
+    private fun releaseWifiBinding(cm: ConnectivityManager?) {
+        wifiBindCallback?.let { try { cm?.unregisterNetworkCallback(it) } catch (_: Exception) {} }
+        wifiBindCallback = null
+        try { cm?.bindProcessToNetwork(null) } catch (_: Exception) {}
+        Log.d(WIFI_TAG, "Released process WiFi binding (hotspot starting)")
     }
 
     // ── Find the hotspot gateway IP from active network interfaces ────────────
@@ -891,7 +1167,10 @@ class FileServerModule : Module() {
 
             val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
             var bodyStr = ""
-            if (contentLength in 1..1_048_576) {
+            // 12MB cap — raised from 1MB to fit a base64-encoded PDF for the
+            // remote-admin "Upload & Print" feature (base64 inflates size ~33%,
+            // so this covers roughly a 9MB source file).
+            if (contentLength in 1..(12 * 1024 * 1024)) {
                 val data = ByteArray(contentLength)
                 var read = 0
                 while (read < contentLength) {
@@ -919,9 +1198,11 @@ class FileServerModule : Module() {
             ))
 
             val noCache = mapOf("Cache-Control" to "no-store")
-            // 30s — long enough to cover the printer/ESP32 readiness check, whose
-            // printer connect-timeout alone can take up to 10s on an unreachable host.
-            val ok = pending.latch.await(30, java.util.concurrent.TimeUnit.SECONDS)
+            // 90s — long enough to cover the printer/ESP32 readiness check (whose
+            // printer connect-timeout alone can take up to 10s on an unreachable
+            // host) and the "Upload & Print" endpoint, which blocks until the
+            // whole job (write-to-disk + IPP send, possibly several copies) finishes.
+            val ok = pending.latch.await(90, java.util.concurrent.TimeUnit.SECONDS)
             Log.d(WIFI_TAG, "AdminServer: latch result for $id -> answered=$ok status=${pending.status}")
             if (!ok) {
                 writeResponse(out, 504, "application/json", noCache, """{"ok":false,"message":"Timed out"}""".toByteArray(Charsets.UTF_8))

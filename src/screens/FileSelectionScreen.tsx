@@ -107,8 +107,13 @@ export default function FileSelectionScreen({ navigation, route, appState, updat
     loadFiles();
 
     const sub = UsbStorage.addUsbUnmountedListener(() => {
+      // Drive pulled mid-selection — bounce straight back to the "Insert USB"
+      // screen so a stale selectedIdx can't be used to Continue with a file
+      // that no longer exists on disk.
       setUsbGone(true);
       setFiles([]);
+      setSelectedIdx(null);
+      navigation.replace('UsbInsert');
     });
     return () => sub.remove();
   }, []);
@@ -179,6 +184,14 @@ export default function FileSelectionScreen({ navigation, route, appState, updat
 
       <View style={styles.main}>
         <Text style={styles.title}>Choose Your File:</Text>
+
+        {!usbGone && (
+          <View style={styles.reminderBanner}>
+            <Text style={styles.reminderText}>
+              📄 Only PDF files are accepted. Convert other file types to PDF before inserting your USB drive.
+            </Text>
+          </View>
+        )}
 
         <View style={styles.card}>
           {loading ? (
@@ -259,6 +272,21 @@ const styles = StyleSheet.create({
     fontSize: 28,
     fontWeight: '800',
     color: T.navy,
+  },
+
+  reminderBanner: {
+    backgroundColor: 'rgba(240,180,41,0.14)',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: 'rgba(240,180,41,0.4)',
+    paddingHorizontal: 18,
+    paddingVertical: 10,
+  },
+  reminderText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    color: T.navyDark,
+    lineHeight: 18,
   },
 
   card: {
