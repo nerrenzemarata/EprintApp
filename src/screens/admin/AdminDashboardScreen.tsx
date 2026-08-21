@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet, SafeAreaView,
   ScrollView, TextInput, FlatList, Alert, PermissionsAndroid, Linking, Platform,
+  BackHandler,
 } from 'react-native';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { WebView } from 'react-native-webview';
@@ -15,7 +16,7 @@ import {
   getSetting, setSetting,
   getAdminUsername, updateAdminPassword,
   getSurveyStats, getSurveyResponses,
-  createBackup, resetAllData, getBackups, BackupInfo,
+  createBackup, resetAllData, restoreBackup, getBackups, BackupInfo,
   getSalesReport, SalesReport, SalesDayStats,
 } from '../../database';
 import { printSurveyReport } from '../../services/surveyReport';
@@ -172,6 +173,7 @@ export default function AdminDashboardScreen({ navigation }: Props) {
 
   const [creatingBackup, setCreatingBackup] = useState(false);
   const [resettingData, setResettingData]   = useState(false);
+  const [restoringFile, setRestoringFile]   = useState<string | null>(null);
   const [backups, setBackups]               = useState<{ fileName: string; size: number; modifiedAt: number }[]>([]);
 
   const [rewardAmountInput, setRewardAmountInput]         = useState('10');
@@ -569,6 +571,37 @@ export default function AdminDashboardScreen({ navigation }: Props) {
               Alert.alert('Reset Failed', e?.message ?? 'Unknown error');
             } finally {
               setResettingData(false);
+            }
+          },
+        },
+      ]
+    );
+  };
+
+  const handleRestoreBackup = (fileName: string) => {
+    if (restoringFile) return;
+    Alert.alert(
+      'Restore This Backup?',
+      `Your CURRENT data will be replaced with what's in "${fileName}".\n\n` +
+      'A fresh backup of what\'s here right now is saved first, so this is never a one-way trip. ' +
+      'The app will close automatically once the restore finishes — reopen it to see the restored data.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Restore',
+          style: 'destructive',
+          onPress: async () => {
+            setRestoringFile(fileName);
+            try {
+              await restoreBackup(fileName);
+              Alert.alert(
+                'Restore Complete',
+                'The app will now close. Reopen it from the home screen to see the restored data.',
+                [{ text: 'OK', onPress: () => BackHandler.exitApp() }],
+              );
+            } catch (e: any) {
+              Alert.alert('Restore Failed', e?.message ?? 'Unknown error');
+              setRestoringFile(null);
             }
           },
         },
@@ -1246,6 +1279,9 @@ export default function AdminDashboardScreen({ navigation }: Props) {
       </View>
 
       <Text style={[styles.voucherSectionLabel, { marginTop: 20 }]}>Backup History ({backups.length})</Text>
+      {backups.length > 0 && (
+        <Text style={[styles.priceSize, { marginBottom: 4 }]}>Tap a backup to restore it.</Text>
+      )}
       {backups.length === 0 ? (
         <View style={styles.emptyWrap}>
           <Text style={styles.emptyIcon}>💾</Text>
@@ -1253,12 +1289,21 @@ export default function AdminDashboardScreen({ navigation }: Props) {
         </View>
       ) : (
         backups.map(b => (
-          <View key={b.fileName} style={[styles.priceCard, { marginBottom: 8 }]}>
+          <TouchableOpacity
+            key={b.fileName}
+            style={[styles.priceCard, { marginBottom: 8 }, restoringFile === b.fileName && { opacity: 0.6 }]}
+            onPress={() => handleRestoreBackup(b.fileName)}
+            activeOpacity={0.85}
+            disabled={!!restoringFile}
+          >
             <View style={styles.priceLeft}>
               <Text style={styles.priceMode} numberOfLines={1}>{b.fileName}</Text>
               <Text style={styles.priceSize}>{formatDateTime(new Date(b.modifiedAt).toISOString())} · {formatBackupSize(b.size)}</Text>
             </View>
-          </View>
+            <Text style={{ fontSize: 13, fontWeight: '700', color: T.navy }}>
+              {restoringFile === b.fileName ? 'Restoring…' : '↺ Restore'}
+            </Text>
+          </TouchableOpacity>
         ))
       )}
     </ScrollView>

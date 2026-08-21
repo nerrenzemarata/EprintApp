@@ -761,3 +761,42 @@ export const resetAllData = async (): Promise<{ backup: BackupInfo }> => {
   await db.execAsync('VACUUM');
   return { backup };
 };
+
+/**
+ * Restores the live database from a previously created backup file.
+ *
+ * Deliberately does NOT reopen the connection afterward — the comment on
+ * `db` above documents that reopening the same SQLite file in-place (during
+ * Fast Refresh) has corrupted this database before. A restore replaces the
+ * file out from under a connection that's still holding it open in-process,
+ * which carries the same risk; closing it and leaving `db`/`__eprintDb` null
+ * forces the next `initDatabase()` call (i.e. the next full app launch) to
+ * open the restored file fresh instead of trying to hot-swap it live.
+ * Callers must have the customer close and reopen the app after this
+ * resolves.
+ *
+ * Takes a fresh backup of the current (about-to-be-overwritten) state first,
+ * so restoring is itself always undoable.
+ */
+export const restoreBackup = async (fileName: string): Promise<void> => {
+  if (!db) throw new Error('Database not initialized');
+
+  const dir = backupsDir();
+  const srcPath = `${dir}${fileName}`;
+  const srcInfo = await FileSystem.getInfoAsync(srcPath);
+  if (!srcInfo.exists) throw new Error('Backup file not found.');
+
+  await createBackup();
+
+  try { await db.execAsync('PRAGMA wal_checkpoint(TRUNCATE)'); } catch (_) {}
+  await db.closeAsync();
+  db = null;
+  globalThis.__eprintDb = undefined;
+  globalThis.__eprintDbInitPromise = undefined;
+
+  const destPath = `${FileSystem.documentDirectory}SQLite/${DB_FILE_NAME}`;
+  await FileSystem.deleteAsync(destPath, { idempotent: true });
+  await FileSystem.deleteAsync(`${destPath}-wal`, { idempotent: true });
+  await FileSystem.deleteAsync(`${destPath}-shm`, { idempotent: true });
+  await FileSystem.copyAsync({ from: srcPath, to: destPath });
+};
